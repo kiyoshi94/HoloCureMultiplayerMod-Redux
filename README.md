@@ -1,4 +1,11 @@
-# Holocure Multiplayer Mod
+# HoloCure Co-op Expansion
+
+This fork of PippleCultist's HoloCure Multiplayer Mod adds a Pass loot button. Open a box, see what rolled and hand it to the friend who needs it. Preview 3 also includes paired specials, teammate cards and optional boss revives.
+
+[Install Preview 3](docs/player-guide/README.txt) | [Patch notes](docs/player-guide/CHANGELOG.md) | [Known issues](docs/player-guide/KNOWN-ISSUES.md)
+
+## PippleCultist's original multiplayer mod
+
 [![Github All Releases](https://img.shields.io/github/downloads/PippleCultist/HoloCureMultiplayerMod/HolocureMultiplayerMod.dll)](https://github.com/PippleCultist/HoloCureMultiplayerMod/releases)
 
 A Holocure mod that adds multiplayer to the game. Will probably be buggy and have random crashes since a lot has been modified in the game to get it working.

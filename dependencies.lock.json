@@ -1,0 +1,64 @@
+{
+  "status": "CANDIDATES ONLY - not downloaded, installed, or runtime validated",
+  "source_commit": "405d501468e8ea687b8c5142f7050ce183568149",
+  "game_version": "0.7.1746645739",
+  "checked_on": "2026-11-10",
+  "assets": [
+    {
+      "repository": "PippleCultist/HoloCureMultiplayerMod",
+      "tag": "v1.4.1",
+      "name": "CallbackManagerMod.dll",
+      "bytes": 428032,
+      "sha256": "f1ec3d222f01ab402f8e9529f5a657d477d01dda9b46e0d9b72d78913450c6c2",
+      "url": "https://github.com/PippleCultist/HoloCureMultiplayerMod/releases/download/v1.4.1/CallbackManagerMod.dll"
+    },
+    {
+      "repository": "PippleCultist/HoloCureMultiplayerMod",
+      "tag": "v1.4.1",
+      "name": "Emotes.zip",
+      "bytes": 27314951,
+      "sha256": "c8411052484f91a9e6bd49862a49c65554d4697a31172711e5fd31c02a46a20a",
+      "url": "https://github.com/PippleCultist/HoloCureMultiplayerMod/releases/download/v1.4.1/Emotes.zip"
+    },
+    {
+      "repository": "PippleCultist/HoloCureMultiplayerMod",
+      "tag": "v1.4.1",
+      "name": "HoloCureMenuMod.dll",
+      "bytes": 84992,
+      "sha256": "fae57f41182984a7e85c3a3ebb54a55d3f1be8124eef3be5dcfcadf74ae7c91a",
+      "url": "https://github.com/PippleCultist/HoloCureMultiplayerMod/releases/download/v1.4.1/HoloCureMenuMod.dll"
+    },
+    {
+      "repository": "PippleCultist/HoloCureMultiplayerMod",
+      "tag": "v1.4.1",
+      "name": "HolocureMultiplayerMod.dll",
+      "bytes": 994816,
+      "sha256": "40945a411163070d211175e77378380ba897ea2986d5a48d3836361dd082c839",
+      "url": "https://github.com/PippleCultist/HoloCureMultiplayerMod/releases/download/v1.4.1/HolocureMultiplayerMod.dll"
+    },
+    {
+      "repository": "AurieFramework/Aurie",
+      "tag": "v2.0.2",
+      "name": "AurieCore.dll",
+      "bytes": 967680,
+      "sha256": "18e3a1de980f487a6b3858b673d2030e96984dd96de3a047b43a263a5ba829ae",
+      "url": "https://github.com/AurieFramework/Aurie/releases/download/v2.0.2/AurieCore.dll"
+    },
+    {
+      "repository": "AurieFramework/Aurie",
+      "tag": "v2.0.2",
+      "name": "AuriePatcher.exe",
+      "bytes": 260096,
+      "sha256": "4d3aec439dbba5209ad48fb0a40d6324406247fe678541df9031f5b89363d536",
+      "url": "https://github.com/AurieFramework/Aurie/releases/download/v2.0.2/AuriePatcher.exe"
+    },
+    {
+      "repository": "AurieFramework/YYToolkit",
+      "tag": "v5.0.0c",
+      "name": "YYToolkit.dll",
+      "bytes": 860672,
+      "sha256": "ae7809f136f9222e5f49393d7ce7c3ad4c375c171308e2414660946d4ba0378a",
+      "url": "https://github.com/AurieFramework/YYToolkit/releases/download/v5.0.0c/YYToolkit.dll"
+    }
+  ]
+}
