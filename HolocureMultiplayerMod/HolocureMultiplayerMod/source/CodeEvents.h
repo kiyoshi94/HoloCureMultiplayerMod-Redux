@@ -47,7 +47,6 @@ extern std::unordered_map<ULONG, SOCKET> listenForClientSocketMap;
 
 extern std::unordered_map<short, std::pair<uint32_t, int>> clientPickupableImageIndexMap;
 
-extern levelUpOption randomWeaponArr[3];
 
 extern uint32_t curUnusedPlayerID;
 
@@ -72,6 +71,7 @@ void CloudMakerAlarmBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValu
 void BaseMobCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+void AttackDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackStepAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackCollisionBaseMobBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
@@ -95,6 +95,9 @@ void YagooPillarStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValu
 void AttackControllerCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CautionStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CautionAttackStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+bool TestCautionDirectionGuard();
+#endif
 void PreCreateStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void VFXStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AfterImageStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
@@ -116,6 +119,7 @@ void StickerCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 void StickerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void TextControllerCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void TitleScreenDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+void TitleScreenDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void TitleScreenStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void TitleCharacterDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void TitleScreenCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
@@ -138,3 +142,5 @@ void StickerAlarm1After(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>
 void CocoWeaponStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CocoWeaponStepAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CocoWeaponCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+
+void WaitingInputManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);

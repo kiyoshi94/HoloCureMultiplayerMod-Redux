@@ -14,6 +14,10 @@
 #include "CommonFunctions.h"
 #include "SteamAPIWrapper.h"
 #include "Button.h"
+#include "TestBridge.h"
+#include "TeamRevives.h"
+#include "TeamRunStats.h"
+#include "DuetSpecials.h"
 #include <iphlpapi.h>
 #include <iostream>
 #include <fstream>
@@ -46,6 +50,7 @@ YYRunnerInterface g_RunnerInterface;
 YYTKInterface* g_ModuleInterface = nullptr;
 PFUNC_YYGMLScript origInputBindingSetScript = nullptr;
 PFUNC_YYGMLScript origInputCheckScript = nullptr;
+PFUNC_YYGMLScript origInputCheckPressedScript = nullptr;
 PFUNC_YYGMLScript origInputSourceModeSetScript = nullptr;
 PFUNC_YYGMLScript origInputSourceClearScript = nullptr;
 PFUNC_YYGMLScript origInputJoinParamsSetScript = nullptr;
@@ -71,6 +76,7 @@ PFUNC_YYGMLScript origEliminateAttackScript = nullptr;
 PFUNC_YYGMLScript origRemoveItemScript = nullptr;
 PFUNC_YYGMLScript origRemovePerkScript = nullptr;
 PFUNC_YYGMLScript origExecuteSpecialAttackScript = nullptr;
+PFUNC_YYGMLScript origTeamDeathScript = nullptr;
 PFUNC_YYGMLScript origDestroyHoloAnvilScript = nullptr;
 PFUNC_YYGMLScript origDestroyGoldenAnvilScript = nullptr;
 PFUNC_YYGMLScript origDestroyGoldenHammerScript = nullptr;
@@ -410,6 +416,9 @@ AurieStatus moduleInitStatus = AURIE_MODULE_INITIALIZATION_FAILED;
 
 void initHooks()
 {
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+	CoopTestBridge::ValidateStartup();
+#endif
 	initButtonMenus();
 
 	initSteamAPIWrapperFuncs();
@@ -466,6 +475,11 @@ void initHooks()
 		}
 	}
 
+    if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME,
+        "gml_Object_obj_InputManager_Step_0",WaitingInputManagerStepBefore,nullptr))) {
+        LogPrint(LOG_SEVERITY_ERROR,"Failed to register waiting input lock");
+        return;
+    }
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_InputManager_Create_0", InputManagerCreateBefore, nullptr)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_InputManager_Create_0");
@@ -491,6 +505,10 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_Enemy_Step_0");
 		return;
 	}
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_DropExp@gml_Object_obj_Enemy_Create_0", DropExpEnemyFuncBefore, nullptr, nullptr)))
+	{
+		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_DropExp@gml_Object_obj_Enemy_Create_0");
+	}
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_PlayerManager_Create_0", PlayerManagerCreateBefore, nullptr)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_PlayerManager_Create_0");
@@ -499,6 +517,11 @@ void initHooks()
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_PlayerManager_Step_0", PlayerManagerStepBefore, PlayerManagerStepAfter)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_PlayerManager_Step_0");
+		return;
+	}
+	if (!TeamRunStats::RegisterCoinPayoutHooks())
+	{
+		LogPrint(LOG_SEVERITY_ERROR, "Failed to register native coin payout hooks");
 		return;
 	}
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_PlayerManager_CleanUp_0", PlayerManagerCleanUpBefore, nullptr)))
@@ -540,6 +563,10 @@ void initHooks()
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_BaseMob_Create_0");
 		return;
+	}
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_Attack_Draw_0", AttackDrawBefore, nullptr)))
+	{
+		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_Attack_Draw_0");
 	}
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_Attack_Create_0", AttackCreateBefore, AttackCreateAfter)))
 	{
@@ -761,7 +788,7 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_TextController_Create_0");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_TitleScreen_Draw_0", TitleScreenDrawBefore, nullptr)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_TitleScreen_Draw_0", TitleScreenDrawBefore, TitleScreenDrawAfter)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_TitleScreen_Draw_0");
 		return;
@@ -893,6 +920,18 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_input_check");
 		return;
 	}
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(
+		MODNAME, "gml_Script_input_check_pressed", nullptr,
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+		CoopTestBridge::InputCheckPressedAfter,
+#else
+		nullptr,
+#endif
+		&origInputCheckPressedScript)))
+	{
+		LogPrint(LOG_SEVERITY_ERROR, "Failed to register pressed input callback");
+		return;
+	}
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_input_source_mode_set", nullptr, nullptr, &origInputSourceModeSetScript)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_input_source_mode_set");
@@ -923,7 +962,7 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_UpdatePlayer@gml_Object_obj_PlayerManager_Other_24");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_AddAttack@gml_Object_obj_PlayerManager_Other_24", nullptr, nullptr, &origAddAttackPlayerManagerOtherScript)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_AddAttack@gml_Object_obj_PlayerManager_Other_24", AddAttackPlayerManagerFuncBefore, nullptr, &origAddAttackPlayerManagerOtherScript)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_AddAttack@gml_Object_obj_PlayerManager_Other_24");
 		return;
@@ -1018,7 +1057,7 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_Confirmed@gml_Object_obj_PlayerManager_Create_0");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ReturnMenu@gml_Object_obj_PlayerManager_Create_0", nullptr, ReturnMenuPlayerManagerFuncAfter, nullptr)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ReturnMenu@gml_Object_obj_PlayerManager_Create_0", ReturnMenuPlayerManagerFuncBefore, ReturnMenuPlayerManagerFuncAfter, nullptr)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_ReturnMenu@gml_Object_obj_PlayerManager_Create_0");
 		return;
@@ -1088,7 +1127,7 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_RemovePerk@gml_Object_obj_PlayerManager_Other_24");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ExecuteSpecialAttack@gml_Object_obj_InputManager_Create_0", ExecuteSpecialAttackBefore, nullptr, &origExecuteSpecialAttackScript)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ExecuteSpecialAttack@gml_Object_obj_InputManager_Create_0", ExecuteSpecialAttackBefore, ExecuteSpecialAttackAfter, &origExecuteSpecialAttackScript)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_ExecuteSpecialAttack@gml_Object_obj_InputManager_Create_0");
 		return;
@@ -1131,6 +1170,11 @@ void initHooks()
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_TakeDamage@gml_Object_obj_BaseMob_Create_0", TakeDamageBaseMobCreateBefore, TakeDamageBaseMobCreateAfter, nullptr)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_TakeDamage@gml_Object_obj_BaseMob_Create_0");
+		return;
+	}
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ApplyDamage@gml_Object_obj_BaseMob_Create_0", DuetSpecials::BeforeApplyDamage, DuetSpecials::AfterApplyDamage, nullptr)))
+	{
+		LogPrint(LOG_SEVERITY_ERROR, "Failed to register the duet special-damage hook");
 		return;
 	}
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_RollMod", nullptr, RollModAfter, nullptr)))
@@ -1188,11 +1232,12 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_Select@gml_Object_obj_CharSelect_Create_0");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_OnDeath@gml_Object_obj_BaseMob_Create_0", OnDeathBaseMobCreateBefore, OnDeathBaseMobCreateAfter, nullptr)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_OnDeath@gml_Object_obj_BaseMob_Create_0", OnDeathBaseMobCreateBefore, OnDeathBaseMobCreateAfter, &origTeamDeathScript)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_OnDeath@gml_Object_obj_BaseMob_Create_0");
 		return;
 	}
+	TeamRevives::SetDeathOriginal(origTeamDeathScript);
 	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_ParseAndPushCommandType@gml_Object_obj_PlayerManager_Other_23", ParseAndPushCommandTypePlayerManagerOtherBefore, nullptr, nullptr)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_ParseAndPushCommandType@gml_Object_obj_PlayerManager_Other_23");
@@ -1463,6 +1508,9 @@ void initHooks()
 	}
 
 	callbackManagerInterfacePtr->LogToFile(MODNAME, "Finished ModuleInitialize");
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+	CoopTestBridge::MarkHooksReady();
+#endif
 }
 
 void runnerInitCallback(FunctionWrapper<void(int)>& dummyWrapper)

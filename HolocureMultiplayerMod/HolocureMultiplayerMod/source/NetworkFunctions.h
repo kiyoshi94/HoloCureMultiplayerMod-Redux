@@ -77,6 +77,7 @@ struct clientMovementQueueData
 // TODO: Fix padding causing these structs to be larger than necessary
 struct messageClientPlayerData
 {
+	static constexpr int payloadLength = 4 + 7 * 4 + 8 * 2 + 1;
 	playerData data;
 
 	messageClientPlayerData(playerData data) : data(data)
@@ -101,6 +102,7 @@ struct messageClientPlayerData
 		readByteBufferToShort(&data.curHaste, messageBuffer, startBufferPos);
 		readByteBufferToShort(&data.curPickupRange, messageBuffer, startBufferPos);
 		readByteBufferToShort(&data.specialMeter, messageBuffer, startBufferPos);
+		readByteBufferToShort(&data.supportTime, messageBuffer, startBufferPos);
 		readByteBufferToChar(&data.truncatedImageIndex, messageBuffer, startBufferPos);
 	}
 
@@ -123,26 +125,32 @@ struct messageClientPlayerData
 		writeShortToByteBuffer(messageBuffer, data.curHaste, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, data.curPickupRange, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, data.specialMeter, startBufferPos);
+		writeShortToByteBuffer(messageBuffer, data.supportTime, startBufferPos);
 		writeCharToByteBuffer(messageBuffer, data.truncatedImageIndex, startBufferPos);
 	}
 };
 
 struct levelUpPausedData
 {
-	uint32_t playerID;
-	optionType levelUpType;
-	RValue levelUpName;
-	// TODO: Check if this doesn't let the string_views get freed
-	std::vector<std::string> gainedMods;
+    uint32_t playerID;
+    optionType levelUpType;
+    std::string levelUpName;
+    std::vector<std::string> gainedMods;
 
-	levelUpPausedData(uint32_t playerID, optionType levelUpType, RValue levelUpName) : playerID(playerID), levelUpType(levelUpType), levelUpName(levelUpName)
-	{
-	}
-
-	levelUpPausedData(uint32_t playerID, optionType levelUpType, RValue levelUpName, std::vector<std::string> gainedMods) : playerID(playerID), levelUpType(levelUpType), levelUpName(levelUpName), gainedMods(gainedMods)
-	{
-	}
+    levelUpPausedData(uint32_t id, optionType type, std::string name, std::vector<std::string> mods = {})
+        : playerID(id), levelUpType(type), levelUpName(std::move(name)), gainedMods(std::move(mods)) {}
 };
+
+bool HasPendingRemoteReward();
+void ResetRemoteReward();
+bool CanPassOpenReward();
+void RecordLocalStampChoice();
+bool PassOpenReward(uint32_t sender, uint64_t run, uint64_t ticket, uint64_t revision, uint32_t recipient, double revealedCoins);
+double OpenBoxRevealedCoins();
+bool CaptureOpenBox(short networkId, uint32_t owner);
+void RememberLootObject(short networkId, std::string stamp = {});
+void ClosePassedGuestReward();
+void ClearPendingMovement();
 
 void clientReceiveMessageHandler();
 void hostReceiveMessageHandler();
@@ -232,6 +240,8 @@ void handleHostHasUnpaused();
 void handleKaelaOreAmount();
 void handleHoldLevelUpClientChoiceMessage();
 void handleEmoteMessage();
+// Main thread only, before clearing per-run player and option data.
+void ResetPendingUpgradeChoices();
 int receiveBytesFromPlayer(uint32_t playerID, char* outputBuffer, int length, bool loopUntilDone = true);
 int sendBytesToPlayer(uint32_t playerID, char* outputBuffer, int length, networkingMessageSendType networkingMessageType, bool loopUntilDone = true);
 int receiveMessage(uint32_t playerID);
@@ -264,7 +274,6 @@ int sendAllInteractableCreateMessage(interactableData data);
 int sendAllInteractableDeleteMessage(short id, char type);
 int sendAllInteractablePlayerInteractedMessage(uint32_t playerID, short id, char type);
 int sendAllStickerPlayerInteractedMessage(uint32_t playerID, std::string stickerID, short id);
-int sendAllBoxPlayerInteractedMessage(uint32_t playerID, levelUpOption* levelUpOptionArr, short id, char boxItemAmount, char isSuperBox);
 int sendInteractFinishedMessage(uint32_t playerID);
 int sendBoxTakeOptionMessage(uint32_t playerID, char boxItemNum);
 int sendAnvilChooseOptionMessage(uint32_t playerID, std::string optionID, std::string optionType, uint32_t coinCost, char anvilOptionType);

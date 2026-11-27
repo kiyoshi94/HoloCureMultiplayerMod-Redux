@@ -17,6 +17,8 @@ void clickNetworkAdapterName();
 void clickHostLanSession();
 void clickJoinLanSession();
 void clickLobbyChooseCharacter();
+bool openLobbySupportSelection();
+bool chooseLobbySupport(std::uint8_t selection);
 void clickLobbyReady();
 void clickLobbySelectMap();
 void clickLobbyStart();
@@ -90,3 +92,5 @@ struct menuGrid
 		}
 	}
 };
+
+extern menuGrid selectingSupportMenuGrid;

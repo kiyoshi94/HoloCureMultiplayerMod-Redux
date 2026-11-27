@@ -2,12 +2,17 @@
 #pragma comment(lib, "Ws2_32.lib")
 #include <WS2tcpip.h> // Apparently important that this gets included before everything else
 #include "Button.h"
+#include "SupportItems.h"
 #include "ModuleMain.h"
 #include "CodeEvents.h"
 #include "SteamHost.h"
 #include "NetworkFunctions.h"
 #include "CommonFunctions.h"
 #include "SteamLobbyBrowser.h"
+#include "TeamRunStats.h"
+#include "TeamRevives.h"
+#include "DuetSpecials.h"
+#include "TeamLoot.h"
 #include <Windows.h>
 #include <fstream>
 #include <iphlpapi.h>
@@ -143,6 +148,30 @@ menuGrid lobbyMenuGrid({
 menuGrid selectingCharacterMenuGrid({
 }, "Selecting Character", &lobbyMenuGrid, nullptr, selectingCharacterMenuGridReturn, nullptr);
 
+namespace {
+void clickLobbySupport();
+std::vector<std::shared_ptr<menuData>> supportButtons{
+	std::make_shared<menuDataButton>(230, 104, 180, 20, "COOP_SUPPORT_NONE", "None", true, clickLobbySupport, nullptr),
+	std::make_shared<menuDataButton>(230, 133, 180, 20, "COOP_SUPPORT_POTION", "Health Potion", true, clickLobbySupport, nullptr),
+	std::make_shared<menuDataButton>(230, 162, 180, 20, "COOP_SUPPORT_DASH", "Dash", true, clickLobbySupport, nullptr),
+	std::make_shared<menuDataButton>(230, 191, 180, 20, "COOP_SUPPORT_SHIELD", "Projectile Shield", true, clickLobbySupport, nullptr),
+	std::make_shared<menuDataButton>(230, 220, 180, 20, "COOP_SUPPORT_NET", "Cast Net", true, clickLobbySupport, nullptr),
+};
+
+void clickLobbySupport()
+{
+	std::shared_ptr<menuData> selected;
+	holoCureMenuInterfacePtr->GetSelectedMenuData(MODNAME, selected);
+	for (std::uint8_t choice = SupportItems::None; choice < SupportItems::Count; ++choice)
+		if (supportButtons[choice] == selected) {
+			chooseLobbySupport(choice);
+			return;
+		}
+}
+}
+
+menuGrid selectingSupportMenuGrid({menuColumn(supportButtons)}, "Choose Support", &lobbyMenuGrid);
+
 menuGrid selectingMapMenuGrid({
 }, "Selecting Map", &lobbyMenuGrid, nullptr, selectingMapMenuGridReturn, nullptr);
 
@@ -154,6 +183,7 @@ void initButtonMenus()
 	lanSessionMenuGrid.initMenuGrid();
 	lobbyMenuGrid.initMenuGrid();
 	selectingCharacterMenuGrid.initMenuGrid();
+	selectingSupportMenuGrid.initMenuGrid();
 	selectingMapMenuGrid.initMenuGrid();
 }
 
@@ -571,8 +601,32 @@ void clickLobbyChooseCharacter()
 	holoCureMenuInterfacePtr->EnableActionButtons(MODNAME);
 	lobbyPlayerDataMap[clientID].isReady = 0;
 	lobbyPlayerDataMap[clientID].charName = "";
+	lobbyPlayerDataMap[clientID].support = SupportItems::None;
 	g_ModuleInterface->CallBuiltin("variable_global_set", { "charSelected", -1 });
 	g_ModuleInterface->CallBuiltin("instance_create_depth", { 0, 0, 0, objCharSelectIndex });
+}
+
+bool openLobbySupportSelection()
+{
+	if (!SupportItems::LocalUnlocked()) return false;
+	for (std::uint8_t choice = SupportItems::None; choice < SupportItems::Count; ++choice)
+		supportButtons[choice]->isVisible = SupportItems::Available(choice);
+	holoCureMenuInterfacePtr->SwapToMenuGrid(MODNAME, selectingSupportMenuGrid.menuGridPtr);
+	return true;
+}
+
+bool chooseLobbySupport(std::uint8_t selection)
+{
+	std::shared_ptr<menuGridData> current;
+	holoCureMenuInterfacePtr->GetCurrentMenuGrid(MODNAME, current);
+	const auto player = lobbyPlayerDataMap.find(clientID);
+	if (current != selectingSupportMenuGrid.menuGridPtr || player == lobbyPlayerDataMap.end() ||
+		player->second.charName.empty() || selection >= SupportItems::Count ||
+		(selection != SupportItems::None && !SupportItems::LocalUnlocked()) ||
+		!SupportItems::Available(selection)) return false;
+	player->second.support = static_cast<char>(selection);
+	holoCureMenuInterfacePtr->SwapToMenuGrid(MODNAME, lobbyMenuGrid.menuGridPtr);
+	return true;
 }
 
 void clickLobbyReady()
@@ -600,6 +654,7 @@ void clickLobbySelectMap()
 
 void clickLobbyStart()
 {
+	if (isHost) { TeamRunStats::BeginRun(); TeamRevives::BeginRun(); DuetSpecials::Reset(); TeamLoot::BeginRun(); }
 	// Start game button
 	numClientsInGame = 0;
 	std::shared_ptr<menuGridData> nullptrMenuGridData = nullptr;

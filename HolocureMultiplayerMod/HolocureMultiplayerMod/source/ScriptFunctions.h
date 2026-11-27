@@ -14,11 +14,15 @@ extern std::unordered_map<uint32_t, RValue> playerItemsMap;
 extern std::unordered_map<uint32_t, RValue> playerAttackIndexMapMap;
 extern std::unordered_map<uint32_t, RValue> currentStickersMap;
 extern std::unordered_map<uint32_t, RValue> summonMap;
+void RememberPlayerSummon(uint32_t playerID, const RValue& summon);
 extern std::unordered_map<uint32_t, RValue> customDrawScriptMap;
 extern std::unordered_map<uint32_t, int> playerPingMap;
 extern std::unordered_map<uint32_t, lobbyPlayerData> lobbyPlayerDataMap;
 extern std::unordered_map<uint32_t, bool> clientUnpausedMap;
 extern int curPlayerID;
+RValue& AddAttackPlayerManagerFuncBefore(CInstance*, CInstance*, RValue&, int, RValue**);
+RValue& DropExpEnemyFuncBefore(CInstance*, CInstance*, RValue&, int, RValue**);
+bool HasEligibleGoldenAnvilPlayer();
 
 enum selectedMenuID
 {
@@ -100,9 +104,11 @@ extern size_t broadcastSocketLen;
 extern bool isClientInInitializeCharacter;
 
 void cleanupPlayerGameData();
+RValue& ExecuteSpecialAttackAfter(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 void cleanupPlayerClientData();
 void unsetPauseMenu();
 void unpauseHost();
+void ResolvePendingAnvilUse(CInstance* manager);
 int getCurPlayerID();
 
 RValue& InitializeCharacterPlayerManagerCreateFuncBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
@@ -121,6 +127,7 @@ RValue& LevelUpPlayerManagerFuncAfter(CInstance* Self, CInstance* Other, RValue&
 RValue& ConfirmedPlayerManagerFuncBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& ConfirmedPlayerManagerFuncAfter(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& ReturnMenuPlayerManagerFuncAfter(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
+RValue& ReturnMenuPlayerManagerFuncBefore(CInstance*,CInstance*,RValue&,int,RValue**);
 RValue& UnpausePlayerManagerFuncBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& ParseAndPushCommandTypePlayerManagerFuncAfter(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& ExecuteAttackBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
@@ -152,3 +159,6 @@ RValue& CreateSummonMobManagerCreateAfter(CInstance* Self, CInstance* Other, RVa
 RValue& HealBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& HealAfter(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
 RValue& RemoveStickerBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args);
+
+bool IsWaitingForParty();
+void FlushClientStampCompletion();

@@ -1,3 +1,4 @@
+#include <WinSock2.h> // Before Windows.h transitively included by the mod headers.
 #include "NetworkFunctions.h"
 #include "ModuleMain.h"
 #include "ScriptFunctions.h"
@@ -5,13 +6,109 @@
 #include "CommonFunctions.h"
 #include "steam/steam_api.h"
 #include "SteamLobbyBrowser.h"
+#include "TeamSync.h"
+#include "TeamRevives.h"
+#include "TeamLoot.h"
+#include "DuetSpecials.h"
+#include "Button.h"
+#include "SupportItems.h"
 #include <semaphore>
 #include <thread>
+#include <mutex>
+#include <chrono>
+#include <cmath>
+
+extern std::unordered_map<uint32_t, uint64> clientIDToSteamIDMap;
+
+// Local tickets reject work queued before an options refresh. The wire format
+// has no generation: an old packet first arriving during a later menu remains
+// indistinguishable from a new choice and needs a future protocol change.
+namespace LevelUpChoiceValidation
+{
+	enum class Kind { Select, Reroll, Eliminate, Hold };
+	struct PendingOptions
+	{
+		uint64_t generation = 0;
+		unsigned eliminatedMask = 0;
+		bool open = false;
+	};
+	inline bool ValidByte(char option, bool allowReroll)
+	{
+		return static_cast<unsigned char>(option) <= (allowReroll ? 4 : 3);
+	}
+	inline bool Accept(PendingOptions& pending, uint64_t generation, char option, Kind kind)
+	{
+		if (!pending.open || generation == 0 || generation != pending.generation ||
+			!ValidByte(option, kind == Kind::Reroll)) return false;
+		const unsigned index = static_cast<unsigned char>(option);
+		if (kind == Kind::Reroll)
+		{
+			if (index != 4) return false;
+			pending.open = false;
+			return true;
+		}
+		if ((pending.eliminatedMask & (1u << index)) != 0) return false;
+		if (kind == Kind::Select) pending.open = false;
+		else if (kind == Kind::Eliminate) pending.eliminatedMask |= 1u << index;
+		return true;
+	}
+}
+
+namespace
+{
+	std::mutex pendingOptionsMutex;
+	std::unordered_map<uint32_t, LevelUpChoiceValidation::PendingOptions> pendingOptions;
+	uint64_t nextOptionsGeneration = 0;
+	constexpr size_t maxQueuedLevelUpChoices = 64;
+
+	template<typename Message> struct QueuedLevelUpChoice
+	{
+		Message message;
+		uint64_t generation;
+	};
+
+	uint64_t currentOptionsGeneration(uint32_t playerID)
+	{
+		std::lock_guard<std::mutex> lock(pendingOptionsMutex);
+		const auto found = pendingOptions.find(playerID);
+		return found != pendingOptions.end() && found->second.open ? found->second.generation : 0;
+	}
+
+	void beginClientOptions(uint32_t playerID)
+	{
+		std::lock_guard<std::mutex> lock(pendingOptionsMutex);
+		// Zero denotes no ticket, including after the extremely unlikely wrap.
+		if (++nextOptionsGeneration == 0) ++nextOptionsGeneration;
+		pendingOptions[playerID] = { nextOptionsGeneration, 0, true };
+	}
+
+	bool acceptClientChoice(uint32_t playerID, uint64_t generation, char option,
+		LevelUpChoiceValidation::Kind kind)
+	{
+		// All engine/map checks happen only on the main thread. Neither find
+		// creates an option entry nor does malformed input create a participant.
+		const auto options = levelUpOptionNamesMap.find(playerID);
+		const auto paused = clientUnpausedMap.find(playerID);
+		const auto player = playerMap.find(playerID);
+		if (!isHost || !hasConnected || playerID == 0 ||
+			options == levelUpOptionNamesMap.end() || paused == clientUnpausedMap.end() || paused->second ||
+			player == playerMap.end() || playerManagerInstanceVar == nullptr ||
+			clientIDToSteamIDMap.find(playerID) == clientIDToSteamIDMap.end() ||
+			!g_ModuleInterface->CallBuiltin("instance_exists", { RValue(playerManagerInstanceVar) }).ToBoolean())
+			return false;
+		// Native menus deactivate world actors, making instance_exists false.
+		// Main-thread-owned player/build maps, roster membership and the pending
+		// generation establish ownership here, including retained spectators.
+		std::lock_guard<std::mutex> lock(pendingOptionsMutex);
+		const auto pending = pendingOptions.find(playerID);
+		return pending != pendingOptions.end() &&
+			LevelUpChoiceValidation::Accept(pending->second, generation, option, kind);
+	}
+}
 
 extern menuGrid lobbyMenuGrid;
 extern menuGrid selectingCharacterMenuGrid;
 extern menuGrid selectingMapMenuGrid;
-extern std::unordered_map<uint32_t, uint64> clientIDToSteamIDMap;
 extern std::unordered_map<uint64, uint32_t> steamIDToClientIDMap;
 extern CSteamLobbyBrowser* steamLobbyBrowser;
 extern std::unordered_map<uint64, steamConnection> steamIDToConnectionMap;
@@ -85,7 +182,7 @@ std::binary_semaphore levelUpOptionsMessageQueueLock(1);
 std::queue<messageLevelUpOptions> levelUpOptionsMessageQueue;
 
 std::binary_semaphore levelUpClientChoiceMessageQueueLock(1);
-std::queue<messageLevelUpClientChoice> levelUpClientChoiceMessageQueue;
+std::queue<QueuedLevelUpChoice<messageLevelUpClientChoice>> levelUpClientChoiceMessageQueue;
 
 std::binary_semaphore destructableCreateMessageQueueLock(1);
 std::queue<messageDestructableCreate> destructableCreateMessageQueue;
@@ -94,7 +191,7 @@ std::binary_semaphore destructableBreakMessageQueueLock(1);
 std::queue<messageDestructableBreak> destructableBreakMessageQueue;
 
 std::binary_semaphore eliminateLevelUpClientChoiceMessageQueueLock(1);
-std::queue<messageEliminateLevelUpClientChoice> eliminateLevelUpClientChoiceMessageQueue;
+std::queue<QueuedLevelUpChoice<messageEliminateLevelUpClientChoice>> eliminateLevelUpClientChoiceMessageQueue;
 
 std::binary_semaphore clientSpecialAttackMessageQueueLock(1);
 std::queue<uint32_t> clientSpecialAttackMessageQueue;
@@ -124,7 +221,381 @@ std::binary_semaphore boxPlayerInteractedMessageQueueLock(1);
 std::queue<messageBoxPlayerInteracted> boxPlayerInteractedMessageQueue;
 
 std::binary_semaphore interactFinishedMessageQueueLock(1);
-bool hasInteractFinishedMessage = false;
+std::queue<uint32_t> finishedInteractionPlayers;
+uint32_t readyInteractionFinish=UINT32_MAX;
+namespace {
+struct RemoteReward {
+    uint32_t owner = UINT32_MAX;
+    int kind = -1; // box=0, anvil=1, golden anvil=2, stamp=4
+    int boxCount = 0;
+    bool superBox = false;
+    unsigned choices = 0;
+} remoteReward;
+short lootNetworkId = -1;
+std::string lootStamp;
+bool localStampChoice = false;
+std::optional<messageBoxPlayerInteracted> openBox;
+bool boxCanPass = false;
+bool guestWaitingAfterPass = false;
+
+std::optional<double> rewardNumber(const RValue& value) {
+    if (value.m_Kind != VALUE_REAL && value.m_Kind != VALUE_INT32 && value.m_Kind != VALUE_INT64)
+        return {};
+    const double number = value.ToDouble();
+    return std::isfinite(number) ? std::optional(number) : std::nullopt;
+}
+
+bool rewardFlag(CInstance* manager, VariableNames name) {
+    const auto value = getInstanceVariable(manager, name);
+    return value.m_Kind == VALUE_BOOL ? value.ToBoolean() : rewardNumber(value).value_or(0) != 0;
+}
+
+bool freshRewardMenu(CInstance* manager, TeamLoot::Kind kind) {
+    if (!manager || !rewardFlag(manager, GML_paused) || !rewardFlag(manager, GML_canControl)) return false;
+    switch (kind) {
+    case TeamLoot::Kind::Box:
+        return rewardFlag(manager, GML_gotBox) &&
+            rewardNumber(getInstanceVariable(manager, GML_currentBoxItem)).value_or(-1) == 0;
+    case TeamLoot::Kind::Anvil:
+        return rewardFlag(manager, GML_gotAnvil) && !rewardFlag(manager, GML_usedAnvil) &&
+            !rewardFlag(manager, GML_enhancing) && !rewardFlag(manager, GML_enhanceDone);
+    case TeamLoot::Kind::GoldenAnvil:
+        return rewardFlag(manager, GML_gotGoldenAnvil) && !rewardFlag(manager, GML_collabDone);
+    case TeamLoot::Kind::Stamp:
+        return rewardFlag(manager, GML_gotSticker) && !localStampChoice;
+    }
+    return false;
+}
+bool validRemoteReward(uint32_t id, int kind) {
+    return isHost && hasConnected && playerManagerInstanceVar && id != 0 && id != UINT32_MAX &&
+        remoteReward.owner == id && remoteReward.kind == kind && !hasClientFinishedInteracting &&
+        playerMap.find(id) != playerMap.end() && clientIDToSteamIDMap.find(id) != clientIDToSteamIDMap.end();
+}
+}
+bool HasPendingRemoteReward() { return remoteReward.owner != UINT32_MAX && !hasClientFinishedInteracting; }
+void ResetRemoteReward() {
+    remoteReward = {};
+    openBox.reset();
+    boxCanPass = false;
+    lootNetworkId = -1;
+    lootStamp.clear();
+    localStampChoice = false;
+    guestWaitingAfterPass = false;
+    readyInteractionFinish=UINT32_MAX;
+    interactFinishedMessageQueueLock.acquire();
+    finishedInteractionPlayers = {};
+    interactFinishedMessageQueueLock.release();
+}
+
+void RememberLootObject(short networkId, std::string stamp) {
+    lootNetworkId = networkId;
+    lootStamp = std::move(stamp);
+    openBox.reset();
+    boxCanPass = false;
+    localStampChoice = false;
+}
+
+void RecordLocalStampChoice() { localStampChoice = true; }
+
+bool CanPassOpenReward() {
+    if (!hasConnected || !playerManagerInstanceVar || IsWaitingForParty()) return false;
+    if (isHost) {
+        const auto ticket = TeamLoot::ActiveTicket();
+        return ticket && ticket->recipient == 0 && lootNetworkId >= 0 &&
+            (ticket->kind != TeamLoot::Kind::Box || (openBox && boxCanPass)) &&
+            freshRewardMenu(playerManagerInstanceVar, ticket->kind);
+    }
+    for (const auto [open, kind] : {std::pair{isClientUsingBox, TeamLoot::Kind::Box},
+        std::pair{isClientUsingAnvil, TeamLoot::Kind::Anvil}, std::pair{isClientUsingGoldenAnvil, TeamLoot::Kind::GoldenAnvil},
+        std::pair{isClientUsingStamp, TeamLoot::Kind::Stamp}}) {
+        if (open) return (kind != TeamLoot::Kind::Box || boxCanPass) && freshRewardMenu(playerManagerInstanceVar, kind);
+    }
+    return false;
+}
+
+double OpenBoxRevealedCoins() {
+    auto* manager = playerManagerInstanceVar;
+    if (!manager || !rewardFlag(manager, GML_gotBox) || !rewardFlag(manager, GML_boxOpenned)) return -1;
+    return rewardNumber(getInstanceVariable(manager, GML_boxCoinGain)).value_or(-1);
+}
+
+namespace {
+bool canPassBox(const messageBoxPlayerInteracted& box, uint32_t owner) {
+    const auto player = lobbyPlayerDataMap.find(owner);
+    if (player == lobbyPlayerDataMap.end() || player->second.charName.empty()) return false;
+    const auto characters = g_ModuleInterface->CallBuiltin("variable_global_get", {"characterData"});
+    const auto character = g_ModuleInterface->CallBuiltin("ds_map_find_value", {characters, player->second.charName.c_str()});
+    if (character.m_Kind != VALUE_OBJECT) return false;
+    const auto mainWeapon = getInstanceVariable(character, GML_attackID);
+    if (mainWeapon.m_Kind != VALUE_STRING) return false;
+    const auto id = mainWeapon.ToString();
+    for (int i = 0; i < box.boxItemAmount; ++i)
+        if (box.randomWeapons[i].optionType == "Weapon" && box.randomWeapons[i].optionID == id) return false;
+    return true;
+}
+
+std::optional<uint16_t> rewardIcon(const RValue& value) {
+    if (value.m_Kind == VALUE_REF) {
+        const auto id = static_cast<uint32_t>(value.m_i64);
+        if (id <= UINT16_MAX) return static_cast<uint16_t>(id);
+        return {};
+    }
+    const auto id = rewardNumber(value);
+    if (!id || *id < 0 || *id > UINT16_MAX || std::floor(*id) != *id) return {};
+    return static_cast<uint16_t>(*id);
+}
+
+void markSuperBoxItem(const messageBoxPlayerInteracted& box, uint32_t owner, bool super) {
+    if (!box.isSuperBox) return;
+    const auto items = isHost ? playerItemsMapMap.find(owner) : playerItemsMapMap.end();
+    if (isHost && items == playerItemsMapMap.end()) return;
+    const auto catalog = isHost ? items->second : getInstanceVariable(playerManagerInstanceVar, GML_ITEMS);
+    const auto& option = box.randomWeapons[0];
+    const auto item = g_ModuleInterface->CallBuiltin("ds_map_find_value", {catalog, option.optionID.c_str()});
+    if (item.m_Kind != VALUE_OBJECT) return;
+    setInstanceVariable(item, GML_becomeSuper, super);
+    setInstanceVariable(item, GML_optionIcon_Normal, RValue(option.optionIcon));
+    setInstanceVariable(item, GML_optionIcon, RValue(super ? option.optionIcon_Super : option.optionIcon));
+}
+
+void applyBoxOffers(const messageBoxPlayerInteracted& box) {
+    const int count = box.boxItemAmount;
+    auto offers = g_ModuleInterface->CallBuiltin("array_create", {count});
+    setInstanceVariable(playerManagerInstanceVar, GML_randomWeapon, offers);
+    for (int i = 0; i < count; ++i) {
+        const auto& offer = box.randomWeapons[i];
+        RValue entry;
+        g_RunnerInterface.StructCreate(&entry);
+        g_ModuleInterface->CallBuiltin("array_set", {offers, i, entry});
+        const bool super = box.isSuperBox != 0;
+        setInstanceVariable(entry, GML_optionIcon, RValue(super ? offer.optionIcon_Super : offer.optionIcon));
+        setInstanceVariable(entry, GML_optionIcon_Normal, RValue(offer.optionIcon));
+        setInstanceVariable(entry, GML_optionIcon_Super, RValue(offer.optionIcon_Super));
+        setInstanceVariable(entry, GML_optionType, RValue(offer.optionType));
+        setInstanceVariable(entry, GML_optionName, RValue(offer.optionName));
+        setInstanceVariable(entry, GML_optionID, RValue(offer.optionID));
+        setInstanceVariable(entry, GML_id, RValue(offer.optionID));
+        if (offer.optionDescription.size() == 1) {
+            setInstanceVariable(entry, GML_optionDescription, RValue(offer.optionDescription.front()));
+        } else {
+            const auto descriptions = g_ModuleInterface->CallBuiltin("array_create", {static_cast<int>(offer.optionDescription.size())});
+            setInstanceVariable(entry, GML_optionDescription, descriptions);
+            for (int line = 0; line < offer.optionDescription.size(); ++line)
+                g_ModuleInterface->CallBuiltin("array_set", {descriptions, line, offer.optionDescription[line].c_str()});
+        }
+        setInstanceVariable(entry, GML_attackID, "");
+        setInstanceVariable(entry, GML_becomeSuper, super);
+        setInstanceVariable(entry, GML_itemType, "");
+        setInstanceVariable(entry, GML_weaponType, "");
+    }
+    setInstanceVariable(playerManagerInstanceVar, GML_boxItemAmount, static_cast<double>(count));
+    setInstanceVariable(playerManagerInstanceVar, GML_superBox, box.isSuperBox != 0);
+    setInstanceVariable(playerManagerInstanceVar, GML_boxCoinRate, static_cast<double>(box.coinRate));
+}
+
+void startSavedBox(const messageBoxPlayerInteracted& box) {
+    // Initialize the reveal state directly. Native getBox would generate new
+    // choices and mutate the recipient's super-item catalog.
+    auto* manager = playerManagerInstanceVar;
+    setInstanceVariable(manager, GML_gotBox, true);
+    setInstanceVariable(manager, GML_paused, true);
+    setInstanceVariable(manager, GML_boxOpenned, false);
+    setInstanceVariable(manager, GML_itemBoxTakeOption, 0.0);
+    setInstanceVariable(manager, GML_currentBoxItem, 0.0);
+    setInstanceVariable(manager, GML_listOfWeaponsToPush, g_ModuleInterface->CallBuiltin("array_create", {0}));
+    setInstanceVariable(manager, GML_boxCoinGain, 0.0);
+    for (const char* field : {"boxAnimState", "boxOpenTime", "boxBounceTime", "boxCoinTime", "superLit", "textPage"})
+        g_ModuleInterface->CallBuiltin("variable_instance_set", {RValue(manager), field, 0.0});
+    const auto container = g_ModuleInterface->CallBuiltin("variable_instance_get", {RValue(manager), "itemBoxContainer"});
+    if (container.m_Kind == VALUE_ARRAY && g_ModuleInterface->CallBuiltin("array_length", {container}).ToInt32() >= 2)
+        g_ModuleInterface->CallBuiltin("array_set", {container, 1, -500.0});
+    applyBoxOffers(box);
+    if (box.revealedCoins >= 0) {
+        // Resume at the native revealed selection screen with the same total.
+        setInstanceVariable(manager, GML_boxOpenned, true);
+        setInstanceVariable(manager, GML_boxCoinGain, box.revealedCoins);
+        g_ModuleInterface->CallBuiltin("variable_instance_set", {RValue(manager), "boxAnimState", 3.0});
+    }
+}
+
+void broadcastBox(const messageBoxPlayerInteracted& box, uint32_t recipient, short worldId) {
+    auto packet = box;
+    packet.m_playerID = recipient;
+    packet.id = worldId;
+    std::vector<char> bytes(packet.getMessageSize());
+    packet.serialize(bytes.data());
+    for (const auto& peer : clientIDToSteamIDMap)
+        sendBytesToPlayer(peer.first, bytes.data(), static_cast<int>(bytes.size()), NETWORKING_MESSAGE_USING_TCP);
+}
+}
+
+bool CaptureOpenBox(short networkId, uint32_t owner) {
+    auto* manager = playerManagerInstanceVar;
+    const auto count = rewardNumber(getInstanceVariable(manager, GML_boxItemAmount));
+    const auto rate = rewardNumber(getInstanceVariable(manager, GML_boxCoinRate));
+    const auto offers = getInstanceVariable(manager, GML_randomWeapon);
+    if (networkId < 0 || !count || *count < 1 || *count > 3 || std::floor(*count) != *count ||
+        !rate || *rate < 0 || *rate > 10000 || offers.m_Kind != VALUE_ARRAY ||
+        g_ModuleInterface->CallBuiltin("array_length", {offers}).ToInt32() < *count) return false;
+    messageBoxPlayerInteracted box;
+    box.boxItemAmount = static_cast<char>(*count);
+    box.coinRate = static_cast<float>(*rate);
+    box.isSuperBox = rewardFlag(manager, GML_superBox) ? 1 : 0;
+    for (int i = 0; i < box.boxItemAmount; ++i) {
+        const auto entry = offers[i];
+        if (entry.m_Kind != VALUE_OBJECT) return false;
+        const auto type = getInstanceVariable(entry, GML_optionType);
+        const auto name = getInstanceVariable(entry, GML_optionName);
+        const auto id = getInstanceVariable(entry, GML_optionID);
+        const auto description = getInstanceVariable(entry, GML_optionDescription);
+        const auto icon = rewardIcon(getInstanceVariable(entry, box.isSuperBox ? GML_optionIcon_Normal : GML_optionIcon));
+        const auto superIcon = box.isSuperBox ? rewardIcon(getInstanceVariable(entry, GML_optionIcon_Super)) : std::optional<uint16_t>(0);
+        if (type.m_Kind != VALUE_STRING || name.m_Kind != VALUE_STRING || id.m_Kind != VALUE_STRING ||
+            !icon || !superIcon || id.ToString().empty()) return false;
+        std::vector<std::string> lines;
+        if (description.m_Kind == VALUE_STRING) lines.push_back(description.ToString());
+        else if (description.m_Kind == VALUE_ARRAY) {
+            const int length = g_ModuleInterface->CallBuiltin("array_length", {description}).ToInt32();
+            if (length < 0 || length > 32) return false;
+            for (int line = 0; line < length; ++line) {
+                const auto text = description[line];
+                if (text.m_Kind != VALUE_STRING) return false;
+                lines.push_back(text.ToString());
+            }
+        } else return false;
+        box.randomWeapons[i] = levelUpOption(type.ToString(), name.ToString(), id.ToString(), std::move(lines), *icon, *superIcon, 0);
+    }
+    lootNetworkId = networkId;
+    boxCanPass = canPassBox(box, owner);
+    openBox = std::move(box);
+    if (owner) {
+        remoteReward = {owner, 0, openBox->boxItemAmount, openBox->isSuperBox == 1};
+        broadcastBox(*openBox, owner, networkId);
+    }
+    return true;
+}
+
+namespace {
+void clearLootMenu(CInstance* manager) {
+    for (const auto flag : {GML_gotBox, GML_gotAnvil, GML_gotGoldenAnvil, GML_gotSticker, GML_usedAnvil,
+        GML_usedSticker, GML_stickerActionSelected, GML_collabDone})
+        setInstanceVariable(manager, flag, false);
+    g_ModuleInterface->CallBuiltin("instance_destroy", {objItemLightBeamIndex});
+}
+
+PFUNC_YYGMLScript openWorldLoot(TeamLoot::Kind kind) {
+    switch (kind) {
+    case TeamLoot::Kind::Anvil: return origGetAnvilScript;
+    case TeamLoot::Kind::GoldenAnvil: return origGetGoldenAnvilScript;
+    case TeamLoot::Kind::Stamp: return origGetStickerScript;
+    default: return nullptr;
+    }
+}
+}
+
+void ClosePassedGuestReward() {
+    auto* manager = playerManagerInstanceVar;
+    if (!hasConnected || isHost || !manager) return;
+    if (isClientUsingBox && rewardFlag(manager, GML_superBox)) {
+        const auto offers = getInstanceVariable(manager, GML_randomWeapon);
+        if (offers.m_Kind == VALUE_ARRAY && g_ModuleInterface->CallBuiltin("array_length", {offers}).ToInt32() == 1) {
+            const auto offer = offers[0];
+            const auto id = getInstanceVariable(offer, GML_optionID);
+            const auto normal = getInstanceVariable(offer, GML_optionIcon_Normal);
+            if (id.m_Kind == VALUE_STRING && rewardIcon(normal)) {
+                messageBoxPlayerInteracted box;
+                box.isSuperBox = 1;
+                box.randomWeapons[0].optionID = id.ToString();
+                box.randomWeapons[0].optionIcon = *rewardIcon(normal);
+                markSuperBoxItem(box, clientID, false);
+            }
+        }
+    }
+    clearLootMenu(manager);
+    unsetPauseMenu();
+    isClientUsingBox = isClientUsingAnvil = isClientUsingGoldenAnvil = isClientUsingStamp = false;
+    currentAnvilRolledMods.clear();
+    hasHostPaused = true;
+    isClientPaused = false;
+    guestWaitingAfterPass = true;
+    setInstanceVariable(manager, GML_paused, true);
+}
+
+bool PassOpenReward(uint32_t sender, uint64_t run, uint64_t id, uint64_t revision, uint32_t recipient, double revealedCoins) {
+    if (!TeamLoot::CanTransfer(sender, run, id, revision, recipient)) return false;
+    const auto ticket = TeamLoot::ActiveTicket();
+    auto* manager = playerManagerInstanceVar;
+    if (!ticket || !manager || lootNetworkId < 0 || !rewardFlag(manager, GML_paused)) return false;
+    if (sender == 0 ? !freshRewardMenu(manager, ticket->kind) :
+        (!validRemoteReward(sender, static_cast<int>(ticket->kind)) || remoteReward.choices || readyInteractionFinish == sender))
+        return false;
+
+    const auto kind = ticket->kind;
+    const auto script = openWorldLoot(kind);
+    CInstance* world = nullptr;
+    if (kind == TeamLoot::Kind::Box) {
+        if (!openBox || !boxCanPass || !std::isfinite(revealedCoins) || revealedCoins < -1 ||
+            revealedCoins > openBox->coinRate * 400.0 * 100.0) return false;
+        if (sender == 0) revealedCoins = OpenBoxRevealedCoins();
+    } else if (kind == TeamLoot::Kind::Stamp && lootStamp.empty()) {
+        return false;
+    }
+    if (recipient == 0 && kind != TeamLoot::Kind::Box) {
+        if (!script) return false;
+        if (!AurieSuccess(g_ModuleInterface->GetInstanceObject(ticket->world_instance, world))) world = nullptr;
+        // The host's reward object is in the paused stage and can be inactive.
+        // The menu's argument and subsequent world settlement use its native ID.
+        if (!world && kind != TeamLoot::Kind::Stamp &&
+            getInstanceVariable(manager, GML_anvilID).ToInt32() != ticket->world_instance) return false;
+    }
+
+    if (!TeamLoot::Transfer(sender, run, id, revision, recipient)) return false;
+    if (openBox) {
+        openBox->revealedCoins = revealedCoins;
+        markSuperBoxItem(*openBox, sender, false);
+        markSuperBoxItem(*openBox, recipient, true);
+    }
+    if (sender == 0 && kind == TeamLoot::Kind::Stamp) {
+        collidedStickerID = lootStamp;
+        isClientUsingStamp = true;
+    }
+    clearLootMenu(manager);
+    if (recipient == 0) {
+        remoteReward = {};
+        readyInteractionFinish = UINT32_MAX;
+        hasClientFinishedInteracting = true;
+        isClientUsingStamp = false;
+        unsetPauseMenu();
+        if (kind == TeamLoot::Kind::Box) {
+            startSavedBox(*openBox);
+        } else {
+            RValue target = world ? RValue(world) :
+                getInstanceVariable(manager, kind == TeamLoot::Kind::Stamp ? GML_stickerID : GML_anvilID);
+            RValue result;
+            RValue* args[]{&target};
+            const auto background = getInstanceVariable(manager, GML_paused_screen_sprite);
+            // The get* methods check the paused flag on entry. No world Step
+            // runs here, and the already-paused world remains deactivated.
+            setInstanceVariable(manager, GML_paused, false);
+            script(manager, nullptr, result, 1, args);
+            setInstanceVariable(manager, GML_paused, true);
+            setInstanceVariable(manager, GML_paused_screen_sprite, background);
+        }
+    } else {
+        hasClientFinishedInteracting = false;
+        if (kind == TeamLoot::Kind::Box) {
+            remoteReward = {recipient, 0, openBox->boxItemAmount, openBox->isSuperBox == 1};
+            broadcastBox(*openBox, recipient, -1);
+        } else if (kind == TeamLoot::Kind::Stamp) {
+            sendAllStickerPlayerInteractedMessage(recipient, lootStamp, lootNetworkId);
+        } else {
+            sendAllInteractablePlayerInteractedMessage(recipient, lootNetworkId, static_cast<char>(kind));
+        }
+    }
+    TeamSync::Flush();
+    return true;
+}
+
 
 std::binary_semaphore boxTakeOptionMessageQueueLock(1);
 std::queue<messageBoxTakeOption> boxTakeOptionMessageQueue;
@@ -166,13 +637,33 @@ std::binary_semaphore kaelaOreAmountQueueLock(1);
 std::queue<messageKaelaOreAmount> kaelaOreAmountQueue;
 
 std::binary_semaphore holdLevelUpClientChoiceMessageQueueLock(1);
-std::queue<messageHoldLevelUpClientChoice> holdLevelUpClientChoiceMessageQueue;
+std::queue<QueuedLevelUpChoice<messageHoldLevelUpClientChoice>> holdLevelUpClientChoiceMessageQueue;
 
 std::binary_semaphore modVersionMessageQueueLock(1);
 std::queue<messageModVersion> modVersionMessageQueue;
 
 std::binary_semaphore emoteMessageQueueLock(1);
 std::queue<messageEmote> emoteMessageQueue;
+
+void ResetPendingUpgradeChoices()
+{
+	// Main-thread lifecycle hook. Never reset the monotonically increasing
+	// ticket counter: a receive already in flight must retain an obsolete ticket.
+	{
+		std::lock_guard<std::mutex> lock(pendingOptionsMutex);
+		pendingOptions.clear();
+	}
+	levelUpClientChoiceMessageQueueLock.acquire();
+	while (!levelUpClientChoiceMessageQueue.empty()) levelUpClientChoiceMessageQueue.pop();
+	levelUpClientChoiceMessageQueueLock.release();
+	eliminateLevelUpClientChoiceMessageQueueLock.acquire();
+	while (!eliminateLevelUpClientChoiceMessageQueue.empty()) eliminateLevelUpClientChoiceMessageQueue.pop();
+	eliminateLevelUpClientChoiceMessageQueueLock.release();
+	holdLevelUpClientChoiceMessageQueueLock.acquire();
+	while (!holdLevelUpClientChoiceMessageQueue.empty()) holdLevelUpClientChoiceMessageQueue.pop();
+	holdLevelUpClientChoiceMessageQueueLock.release();
+	levelUpOptionNamesMap.clear();
+}
 
 // Message handler should probably only handle receiving messages. Let the sending be handled somewhere else
 
@@ -216,7 +707,7 @@ void hostReceiveMessageHandler()
 		}
 		std::shared_ptr<menuGridData> curMenuGridPtr;
 		holoCureMenuInterfacePtr->GetCurrentMenuGrid(MODNAME, curMenuGridPtr);
-		if (curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr)
+		if (curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr || curMenuGridPtr == selectingSupportMenuGrid.menuGridPtr)
 		{
 			for (uint32_t disconnectedPlayerID : playerDisconnectedList)
 			{
@@ -242,22 +733,21 @@ void hostReceiveMessageHandler()
 
 void processLevelUp(levelUpPausedData& levelUpData, CInstance* playerManagerInstance)
 {
-	callbackManagerInterfacePtr->LogToFile(MODNAME, "Processing level up %s for client %d", std::string(levelUpData.levelUpName.ToString()).c_str(), curPlayerID);
-	RValue levelUpName = levelUpData.levelUpName;
+	callbackManagerInterfacePtr->LogToFile(MODNAME, "Processing level up %s for client %d", levelUpData.levelUpName.c_str(), curPlayerID);
+	if (!playerManagerInstance || levelUpData.levelUpName.empty() || levelUpData.levelUpName.size()>128) return;
+	RValue levelUpName(levelUpData.levelUpName.c_str());
 	RValue returnVal;
 	switch (levelUpData.levelUpType)
 	{
 		case optionType_Weapon:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddAttackPlayerManagerOtherScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
 		case optionType_Skill:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			inAddPerkPlayerManagerOther = true;
 			origAddPerkScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			inAddPerkPlayerManagerOther = false;
@@ -267,49 +757,34 @@ void processLevelUp(levelUpPausedData& levelUpData, CInstance* playerManagerInst
 				if (curSummon.m_Kind == VALUE_UNDEFINED)
 				{
 					RValue playerSummon = getInstanceVariable(playerManagerInstance, GML_playerSummon);
-					if (playerSummon.m_Kind == VALUE_OBJECT || playerSummon.m_Kind == VALUE_REF)
-					{
-						summonMap[curPlayerID] = playerSummon;
-					}
-					else if (playerSummon.m_Kind == VALUE_ARRAY)
-					{
-						// Add array to some keep alive array
-						RValue keepAliveArr = g_ModuleInterface->CallBuiltin("variable_global_get", { "keepAliveArr" });
-						g_ModuleInterface->CallBuiltin("array_push", { keepAliveArr, playerSummon });
-						summonMap[curPlayerID] = playerSummon;
-					}
-					else
-					{
-//						DbgPrintEx(LOG_SEVERITY_ERROR, "Couldn't find player summon %d", playerSummon.m_Kind);
-					}
+					if (playerSummon.m_Kind == VALUE_OBJECT || playerSummon.m_Kind == VALUE_REF ||
+						playerSummon.m_Kind == VALUE_ARRAY)
+						RememberPlayerSummon(curPlayerID, playerSummon);
 				}
 			}
 			break;
 		}
 		case optionType_Item:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddItemScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
 		case optionType_Consumable:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddConsumableScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
 		case optionType_StatUp:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddStatScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
 		case optionType_Enchant:
 		{
-			RValue** args = new RValue*[2];
+			RValue* args[2]{};
 			int gainedModsSize = static_cast<int>(levelUpData.gainedMods.size());
 			RValue gainedModsArr = g_ModuleInterface->CallBuiltin("array_create", { gainedModsSize });
 			for (int i = 0; i < gainedModsSize; i++)
@@ -323,15 +798,13 @@ void processLevelUp(levelUpPausedData& levelUpData, CInstance* playerManagerInst
 		}
 		case optionType_Collab:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddCollabScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
 		case optionType_SuperCollab:
 		{
-			RValue** args = new RValue*[1];
-			args[0] = &levelUpName;
+			RValue* args[] = { &levelUpName };
 			origAddSuperCollabScript(playerManagerInstance, nullptr, returnVal, 1, args);
 			break;
 		}
@@ -344,14 +817,69 @@ void processLevelUp(levelUpPausedData& levelUpData, CInstance* playerManagerInst
 
 inline void getInputState(const char* inputName, size_t playerIndex, RValue& result)
 {
-	RValue** args = new RValue*[2];
-	args[0] = new RValue(inputName);
-	args[1] = new RValue(static_cast<double>(playerIndex));
+	RValue name(inputName), index(static_cast<double>(playerIndex));
+	RValue* args[] = { &name, &index };
 	origInputCheckScript(globalInstance, nullptr, result, 2, args);
+}
+
+namespace
+{
+int receiveLanPayload(SOCKET socket, char* outputBuffer, int length, bool loopUntilDone,
+	std::chrono::milliseconds frameTimeout = std::chrono::seconds(10))
+{
+	const auto started = std::chrono::steady_clock::now();
+	int received = 0;
+	while (received < length)
+	{
+		if (!hasConnected) return 0;
+		if (std::chrono::steady_clock::now() - started >= frameTimeout)
+		{
+			// A partially consumed TCP frame cannot be resumed as a new message.
+			// End that connection rather than interpreting its suffix as a type.
+			shutdown(socket, SD_BOTH);
+			WSASetLastError(WSAECONNABORTED);
+			return -1;
+		}
+		fd_set readable;
+		FD_ZERO(&readable);
+		FD_SET(socket, &readable);
+		timeval wait{ 0, (!loopUntilDone && received == 0) ? 0L : 50000L };
+		const int ready = select(0, &readable, nullptr, nullptr, &wait);
+		if (ready == 0)
+		{
+			if (!loopUntilDone && received == 0)
+			{
+				WSASetLastError(WSAEWOULDBLOCK);
+				return -1;
+			}
+			continue;
+		}
+		if (ready == SOCKET_ERROR)
+		{
+			if (WSAGetLastError() == WSAEINTR) continue;
+			return -1;
+		}
+		const int count = recv(socket, outputBuffer + received, length - received, 0);
+		if (count == 0) return 0;
+		if (count < 0)
+		{
+			const int error = WSAGetLastError();
+			if (error == WSAEWOULDBLOCK || error == WSAEINTR) continue;
+			return -1;
+		}
+		received += count;
+	}
+	return received;
+}
 }
 
 int receiveBytesFromPlayer(uint32_t playerID, char* outputBuffer, int length, bool loopUntilDone)
 {
+	if (length < 0 || (length > 0 && outputBuffer == nullptr))
+	{
+		WSASetLastError(WSAEINVAL);
+		return -1;
+	}
 	if (steamIDToClientIDMap.empty())
 	{
 		// Assume that it's not using steam and is using LAN
@@ -364,29 +892,11 @@ int receiveBytesFromPlayer(uint32_t playerID, char* outputBuffer, int length, bo
 		else
 		{
 			// Assume it's receiving from a client
-			curSocket = clientSocketMap[playerID];
+			const auto found = clientSocketMap.find(playerID);
+			if (found == clientSocketMap.end()) { WSASetLastError(WSAENOTCONN); return -1; }
+			curSocket = found->second;
 		}
-		char* curPtr = outputBuffer;
-		int numBytesLeft = length;
-		while (numBytesLeft > 0)
-		{
-			int numBytes = recv(curSocket, curPtr, numBytesLeft, 0);
-			if (numBytes == 0)
-			{
-				return 0;
-			}
-			if (numBytes < 0)
-			{
-				int error = WSAGetLastError();
-				if ((error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTSOCK) || (!loopUntilDone && numBytesLeft == length))
-				{
-					return -1;
-				}
-				continue;
-			}
-			numBytesLeft -= numBytes;
-			curPtr += numBytes;
-		}
+		return receiveLanPayload(curSocket, outputBuffer, length, loopUntilDone);
 	}
 	else
 	{
@@ -679,28 +1189,17 @@ int receiveInputMessage(uint32_t playerID, MessageTypes messageType)
 	}
 
 	clientMovementData inputData = clientMovementData(messageType, direction, isPlayerMoving, isDownHeld, isUpHeld, isLeftHeld, isRightHeld);
-	lastTimeReceivedMoveDataMapLock.acquire();
-	auto lastTimeFind = lastTimeReceivedMoveDataMap.find(playerID);
-	if (lastTimeFind == lastTimeReceivedMoveDataMap.end())
-	{
-		lastTimeReceivedMoveDataMap[playerID] = clientMovementQueueData(timeNum, 0);
-		lastTimeReceivedMoveDataMap[playerID].data.push(inputData);
-	}
-	else
-	{
-		if (lastTimeReceivedMoveDataMap[playerID].data.size() < 6)
-		{
-			// Only add to the queue if there are less than .1 seconds worth of messages in the queue.
-			// Does mean that messages are dropped, but it's better than having the client input being forever delayed
-			lastTimeReceivedMoveDataMap[playerID].data.push(inputData);
-		}
-	}
-	lastTimeReceivedMoveDataMapLock.release();
+    lastTimeReceivedMoveDataMapLock.acquire();
+    auto& pending=lastTimeReceivedMoveDataMap.try_emplace(playerID,0,0).first->second.data;
+    if (pending.size()>=4) pending.pop(); // Prefer fresh direction changes to old input.
+    pending.push(inputData);
+    lastTimeReceivedMoveDataMapLock.release();
 	return curMessageLen;
 }
 
 void processInputMessage(clientMovementData data, uint32_t playerID)
 {
+	if (IsWaitingForParty() || TeamRevives::IsDowned(playerID)) return;
 	if (!playerMap.empty())
 	{
 		RValue doesPlayerExist = g_ModuleInterface->CallBuiltin("instance_exists", { playerMap[playerID] });
@@ -708,11 +1207,13 @@ void processInputMessage(clientMovementData data, uint32_t playerID)
 		{
 			return;
 		}
+		const int horizontalDiff = data.isRightHeld - data.isLeftHeld;
+		const int verticalDiff = data.isDownHeld - data.isUpHeld;
+		SupportItems::TrackGuestMovement(playerID, horizontalDiff, verticalDiff);
+		if (getInstanceVariable(playerMap[playerID], GML_isDashing).ToBoolean()) return;
+
 		VariableNames spriteType = data.isPlayerMoving ? GML_runSprite : GML_idleSprite;
 		setInstanceVariable(playerMap[playerID], GML_sprite_index, getInstanceVariable(playerMap[playerID], spriteType));
-
-		double horizontalDiff = data.isRightHeld - data.isLeftHeld;
-		double verticalDiff = data.isDownHeld - data.isUpHeld;
 
 		RValue playerX = getInstanceVariable(playerMap[playerID], GML_x);
 		RValue playerY = getInstanceVariable(playerMap[playerID], GML_y);
@@ -746,38 +1247,33 @@ void processInputMessage(clientMovementData data, uint32_t playerID)
 	}
 }
 
+void ClearPendingMovement()
+{
+    lastTimeReceivedMoveDataMapLock.acquire();
+    lastTimeReceivedMoveDataMap.clear();
+    lastTimeReceivedMoveDataMapLock.release();
+}
+
 void handleInputMessage(CInstance* Self)
 {
-	uint32_t playerID = getPlayerID(getInstanceVariable(Self, GML_id).ToInstance());
-	clientMovementQueueData* curData = nullptr;
-	bool hasFoundData = false;
-	auto lastTimeFind = lastTimeReceivedMoveDataMap.find(playerID);
-	if (lastTimeFind != lastTimeReceivedMoveDataMap.end())
-	{
-		curData = &(lastTimeFind->second);
-		hasFoundData = true;
-	}
-	if (hasFoundData)
-	{
-		int numMessagesToProcess = timeNum - curData->lastTimeNumUpdated + curData->numEarlyUpdates;
-		int numMessagesProcessed;
-		for (numMessagesProcessed = 0; numMessagesProcessed < numMessagesToProcess; numMessagesProcessed++)
-		{
-			clientMovementData movementData;
-			lastTimeReceivedMoveDataMapLock.acquire();
-			if (curData->data.empty())
-			{
-				lastTimeReceivedMoveDataMapLock.release();
-				break;
-			}
-			movementData = curData->data.front();
-			curData->data.pop();
-			lastTimeReceivedMoveDataMapLock.release();
-			processInputMessage(movementData, playerID);
-		}
-		curData->lastTimeNumUpdated = timeNum;
-		curData->numEarlyUpdates = numMessagesToProcess - numMessagesProcessed;
-	}
+    const auto playerID=getPlayerID(getInstanceVariable(Self,GML_id).ToInstance());
+    if (playerID==0 || playerID==100000 || IsWaitingForParty()) return;
+    clientMovementData input[2];
+    unsigned count=0;
+    lastTimeReceivedMoveDataMapLock.acquire();
+    const auto found=lastTimeReceivedMoveDataMap.find(playerID);
+    if (found!=lastTimeReceivedMoveDataMap.end()) {
+        auto& state=found->second;
+        const unsigned delta=timeNum>=state.lastTimeNumUpdated ? timeNum-state.lastTimeNumUpdated : 0;
+        const unsigned steps=(std::min)(2u,delta+static_cast<unsigned>((std::max)(0,state.numEarlyUpdates)));
+        while (count<steps && !state.data.empty()) {
+            input[count++]=state.data.front();state.data.pop();
+        }
+        state.lastTimeNumUpdated=timeNum;
+        state.numEarlyUpdates=static_cast<int>(steps-count);
+    }
+    lastTimeReceivedMoveDataMapLock.release();
+    for (unsigned i=0;i<count;++i) processInputMessage(input[i],playerID);
 }
 
 int receiveRoomMessage(uint32_t playerID)
@@ -1003,7 +1499,7 @@ std::unordered_map<uint32_t, bool> isPlayerCreatedMap;
 
 int receiveClientPlayerDataMessage(uint32_t playerID)
 {
-	const int inputMessageLen = sizeof(messageClientPlayerData);
+	const int inputMessageLen = messageClientPlayerData::payloadLength;
 	char inputMessage[inputMessageLen];
 	int curMessageLen = inputMessageLen;
 	int result = -1;
@@ -1062,6 +1558,8 @@ void handleClientPlayerDataMessage()
 			setInstanceVariable(instance, GML_haste, RValue(clientPlayerData.curHaste));
 			setInstanceVariable(instance, GML_pickupRange, RValue(clientPlayerData.curPickupRange));
 			setInstanceVariable(instance, GML_specialMeter, RValue(clientPlayerData.specialMeter));
+			if (clientPlayerData.m_playerID == clientID)
+				SupportItems::SetRemoteRemaining(clientPlayerData.supportTime);
 			setInstanceVariable(instance, GML_food, RValue(foodMultiplier));
 			// Need to set the playersnapshot for some stats to make sure it displays in the pause menu
 			// Seems like it is possible for this to still be nullptr if the player manager step doesn't run early enough
@@ -1126,11 +1624,6 @@ void handleAttackCreateMessage()
 				setInstanceVariable(createdInstance, GML_image_angle, RValue(curData.imageAngle));
 				setInstanceVariable(createdInstance, GML_image_alpha, RValue(curData.imageAlpha));
 				setInstanceVariable(createdInstance, GML_sprite_index, RValue(curData.spriteIndex));
-				setInstanceVariable(createdInstance, GML_customDrawScriptAbove, RValue(false));
-				setInstanceVariable(createdInstance, GML_customDrawScriptBelow, RValue(false));
-				setInstanceVariable(createdInstance, GML_transparent, RValue(false));
-				setInstanceVariable(createdInstance, GML_isEnemy, RValue(true));
-				setInstanceVariable(createdInstance, GML_spriteColor, RValue(0xFFFFFF));
 				setInstanceVariable(createdInstance, GML_duration, RValue(0));
 				setInstanceVariable(createdInstance, GML_image_speed, RValue(0));
 				attackMap[curData.instanceID] = createdInstance;
@@ -1512,6 +2005,7 @@ int receiveLevelUpOptionsMessage(uint32_t playerID)
 {
 	messageLevelUpOptions curMessage = messageLevelUpOptions();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	levelUpOptionsMessageQueueLock.acquire();
 	levelUpOptionsMessageQueue.push(curMessage);
 	levelUpOptionsMessageQueueLock.release();
@@ -1534,6 +2028,16 @@ void handleLevelUpOptionsMessage(CInstance* playerManager)
 			levelUpOptionsMessageQueueLock.release();
 			break;
 		}
+		levelUpOptionsMessageQueueLock.release();
+
+		const auto player = playerMap.find(clientID);
+		RValue options = getInstanceVariable(playerManager, GML_options);
+		if (player == playerMap.end() || options.m_Kind != VALUE_ARRAY ||
+			g_ModuleInterface->CallBuiltin("array_length", { options }).ToInt32() < 4) return;
+		for (int i = 0; i < 4; ++i)
+			if (options[i].m_Kind != VALUE_OBJECT) return;
+
+		levelUpOptionsMessageQueueLock.acquire();
 		messageLevelUpOptions curMessage = levelUpOptionsMessageQueue.front();
 		levelUpOptionsMessageQueue.pop();
 		levelUpOptionsMessageQueueLock.release();
@@ -1541,9 +2045,8 @@ void handleLevelUpOptionsMessage(CInstance* playerManager)
 		setInstanceVariable(playerManager, GML_paused, RValue(true));
 		setInstanceVariable(playerManager, GML_leveled, RValue(true));
 		setInstanceVariable(playerManager, GML_controlsFree, RValue(true));
-		setInstanceVariable(playerMap[clientID], GML_canControl, RValue(false));
+		setInstanceVariable(player->second, GML_canControl, RValue(false));
 		isClientPaused = true;
-		RValue options = getInstanceVariable(playerManager, GML_options);
 		for (int i = 0; i < 4; i++)
 		{
 			levelUpOption curOption = curMessage.optionArr[i];
@@ -1566,6 +2069,9 @@ void handleLevelUpOptionsMessage(CInstance* playerManager)
 				}
 				setInstanceVariable(options[i], GML_optionDescription, optionDescriptionArr);
 			}
+			// The guest reuses the same native structs for later rewards.
+			setInstanceVariable(options[i], GML_gainedMods, RValue(-1));
+			setInstanceVariable(options[i], GML_offeredMod, RValue(-1));
 			if (!curOption.modsList.empty())
 			{
 				if (curOption.isModsListNew == 0)
@@ -1582,12 +2088,6 @@ void handleLevelUpOptionsMessage(CInstance* playerManager)
 				{
 					setInstanceVariable(options[i], GML_offeredMod, curOption.modsList[0].c_str());
 				}
-			}
-			else
-			{
-				// Clears out any previous enchants
-				setInstanceVariable(options[i], GML_gainedMods, RValue(-1));
-				setInstanceVariable(options[i], GML_offeredMod, RValue(-1));
 			}
 			// TODO: Add mods option as well
 			if (curOption.optionType.compare("Weapon") == 0)
@@ -1633,7 +2133,7 @@ void handleLevelUpOptionsMessage(CInstance* playerManager)
 				}
 			}
 		}
-	} while (true);
+	} while (!isClientPaused);
 }
 
 std::vector<levelUpPausedData> levelUpPausedList;
@@ -1641,10 +2141,15 @@ std::vector<levelUpPausedData> levelUpPausedList;
 int receiveLevelUpClientChoiceMessage(uint32_t playerID)
 {
 	messageLevelUpClientChoice curMessage = messageLevelUpClientChoice();
+	const uint64_t generation = currentOptionsGeneration(playerID);
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen != 1) return curMessageLen <= 0 ? curMessageLen : -1;
+	if (!LevelUpChoiceValidation::ValidByte(curMessage.levelUpOption, true)) return curMessageLen;
 	curMessage.m_playerID = playerID;
+	if (generation == 0) return curMessageLen;
 	levelUpClientChoiceMessageQueueLock.acquire();
-	levelUpClientChoiceMessageQueue.push(curMessage);
+	if (levelUpClientChoiceMessageQueue.size() < maxQueuedLevelUpChoices)
+		levelUpClientChoiceMessageQueue.push({ curMessage, generation });
 	levelUpClientChoiceMessageQueueLock.release();
 
 	return curMessageLen;
@@ -1660,20 +2165,24 @@ void handleLevelUpClientChoiceMessage()
 			levelUpClientChoiceMessageQueueLock.release();
 			break;
 		}
-		messageLevelUpClientChoice curMessage = levelUpClientChoiceMessageQueue.front();
+		const auto queued = levelUpClientChoiceMessageQueue.front();
+		messageLevelUpClientChoice curMessage = queued.message;
 		levelUpClientChoiceMessageQueue.pop();
 		levelUpClientChoiceMessageQueueLock.release();
 
-		int levelUpOption = curMessage.levelUpOption;
+		int levelUpOption = static_cast<unsigned char>(curMessage.levelUpOption);
 		uint32_t playerID = curMessage.m_playerID;
+		const auto kind = levelUpOption == 4 ? LevelUpChoiceValidation::Kind::Reroll : LevelUpChoiceValidation::Kind::Select;
+		if (!acceptClientChoice(playerID, queued.generation, curMessage.levelUpOption, kind)) continue;
+		// acceptClientChoice verified the entry; consuming choices never insert it.
+		const auto optionNames = levelUpOptionNamesMap.find(playerID);
 
 		// Chose an upgrade option
-		if (levelUpOption < 4)
+		if (levelUpOption >= 0 && levelUpOption < 4)
 		{
-			RValue playerManager = g_ModuleInterface->CallBuiltin("instance_find", { objPlayerManagerIndex, 0 });
-			RValue options = getInstanceVariable(playerManager, GML_options);
-			levelUpPausedList.push_back(levelUpPausedData(playerID, levelUpOptionNamesMap[playerID].optionArr[levelUpOption].first, levelUpOptionNamesMap[playerID].optionArr[levelUpOption].second.c_str()));
-			clientUnpausedMap[playerID] = true;
+			levelUpPausedList.push_back(levelUpPausedData(playerID, optionNames->second.optionArr[levelUpOption].first, optionNames->second.optionArr[levelUpOption].second.c_str()));
+			clientUnpausedMap.find(playerID)->second = true;
+			levelUpOptionNamesMap.erase(optionNames);
 			if (isHostWaitingForClientUnpause)
 			{
 				// TODO: Can probably just count the number of client players left paused. Not too important though
@@ -1704,19 +2213,19 @@ void handleLevelUpClientChoiceMessage()
 			// Add to reroll container to decrease the chance of skipped upgrades
 			for (int i = 0; i < 4; i++)
 			{
-				optionType levelUpType = levelUpOptionNamesMap[playerID].optionArr[i].first;
+				optionType levelUpType = optionNames->second.optionArr[i].first;
 				if (levelUpType == optionType_Weapon || levelUpType == optionType_Item || levelUpType == optionType_Skill)
 				{
 					RValue rerollContainer = getInstanceVariable(playerManagerInstanceVar, GML_rerollContainer);
-					RValue rerollContainerOptionCount = g_ModuleInterface->CallBuiltin("variable_instance_get", { rerollContainer, levelUpOptionNamesMap[playerID].optionArr[i].second.c_str() });
+					RValue rerollContainerOptionCount = g_ModuleInterface->CallBuiltin("variable_instance_get", { rerollContainer, optionNames->second.optionArr[i].second.c_str() });
 					if (rerollContainerOptionCount.m_Kind == VALUE_UNDEFINED || rerollContainerOptionCount.m_Kind == VALUE_UNSET)
 					{
 						// For some reason, this doesn't work properly if an int is passed in and needs a real number instead. Probably something weird with GML
-						g_ModuleInterface->CallBuiltin("variable_instance_set", { rerollContainer, levelUpOptionNamesMap[playerID].optionArr[i].second.c_str(), 1.0});
+						g_ModuleInterface->CallBuiltin("variable_instance_set", { rerollContainer, optionNames->second.optionArr[i].second.c_str(), 1.0});
 					}
 					else
 					{
-						g_ModuleInterface->CallBuiltin("variable_instance_set", { rerollContainer, levelUpOptionNamesMap[playerID].optionArr[i].second.c_str(), rerollContainerOptionCount.ToDouble() + 1});
+						g_ModuleInterface->CallBuiltin("variable_instance_set", { rerollContainer, optionNames->second.optionArr[i].second.c_str(), rerollContainerOptionCount.ToDouble() + 1});
 					}
 				}
 			}
@@ -1728,7 +2237,7 @@ void handleLevelUpClientChoiceMessage()
 			optionType optionType1 = convertStringOptionTypeToEnum(getInstanceVariable(options[1], GML_optionType));
 			optionType optionType2 = convertStringOptionTypeToEnum(getInstanceVariable(options[2], GML_optionType));
 			optionType optionType3 = convertStringOptionTypeToEnum(getInstanceVariable(options[3], GML_optionType));
-			levelUpOptionNamesMap[playerID] = levelUpOptionNames(
+			optionNames->second = levelUpOptionNames(
 				std::make_pair(optionType0, std::string(getInstanceVariable(options[0], GML_optionID).ToString())),
 				std::make_pair(optionType1, std::string(getInstanceVariable(options[1], GML_optionID).ToString())),
 				std::make_pair(optionType2, std::string(getInstanceVariable(options[2], GML_optionID).ToString())),
@@ -1840,9 +2349,14 @@ int receiveEliminateLevelUpClientChoiceMessage(uint32_t playerID)
 {
 	messageEliminateLevelUpClientChoice curMessage = messageEliminateLevelUpClientChoice();
 	curMessage.m_playerID = playerID;
+	const uint64_t generation = currentOptionsGeneration(playerID);
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen != 1) return curMessageLen <= 0 ? curMessageLen : -1;
+	if (!LevelUpChoiceValidation::ValidByte(curMessage.levelUpOption, false)) return curMessageLen;
+	if (generation == 0) return curMessageLen;
 	eliminateLevelUpClientChoiceMessageQueueLock.acquire();
-	eliminateLevelUpClientChoiceMessageQueue.push(curMessage);
+	if (eliminateLevelUpClientChoiceMessageQueue.size() < maxQueuedLevelUpChoices)
+		eliminateLevelUpClientChoiceMessageQueue.push({ curMessage, generation });
 	eliminateLevelUpClientChoiceMessageQueueLock.release();
 
 	return curMessageLen;
@@ -1858,39 +2372,42 @@ void handleEliminateLevelUpClientChoiceMessage()
 			eliminateLevelUpClientChoiceMessageQueueLock.release();
 			break;
 		}
-		messageEliminateLevelUpClientChoice curMessage = eliminateLevelUpClientChoiceMessageQueue.front();
+		const auto queued = eliminateLevelUpClientChoiceMessageQueue.front();
+		messageEliminateLevelUpClientChoice curMessage = queued.message;
 		eliminateLevelUpClientChoiceMessageQueue.pop();
 		eliminateLevelUpClientChoiceMessageQueueLock.release();
 
 		uint32_t playerID = curMessage.m_playerID;
-		int levelUpOption = curMessage.levelUpOption;
+		if (!LevelUpChoiceValidation::ValidByte(curMessage.levelUpOption, false)) continue;
+		int levelUpOption = static_cast<unsigned char>(curMessage.levelUpOption);
+		const auto optionNames = levelUpOptionNamesMap.find(playerID);
+		if (optionNames == levelUpOptionNamesMap.end()) continue;
+		const auto type = optionNames->second.optionArr[levelUpOption].first;
+		if (type != optionType_Weapon && type != optionType_Item && type != optionType_Skill) continue;
+		if (!acceptClientChoice(playerID, queued.generation, curMessage.levelUpOption,
+			LevelUpChoiceValidation::Kind::Eliminate)) continue;
 		RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 
 		swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
 
 		RValue returnVal;
-		RValue optionName(levelUpOptionNamesMap[playerID].optionArr[levelUpOption].second);
+		RValue optionName(optionNames->second.optionArr[levelUpOption].second);
+		RValue* args[] = { &optionName };
 
-		switch (levelUpOptionNamesMap[playerID].optionArr[levelUpOption].first)
+		switch (type)
 		{
 			case optionType_Weapon:
 			{
-				RValue** args = new RValue*[1];
-				args[0] = &optionName;
 				origEliminateAttackScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 				break;
 			}
 			case optionType_Item:
 			{
-				RValue** args = new RValue*[1];
-				args[0] = &optionName;
 				origRemoveItemScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 				break;
 			}
 			case optionType_Skill:
 			{
-				RValue** args = new RValue*[1];
-				args[0] = &optionName;
 				origRemovePerkScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 				break;
 			}
@@ -1907,7 +2424,7 @@ void handleEliminateLevelUpClientChoiceMessage()
 int receiveClientSpecialAttackMessage(uint32_t playerID)
 {
 	clientSpecialAttackMessageQueueLock.acquire();
-	clientSpecialAttackMessageQueue.push(playerID);
+	if (clientSpecialAttackMessageQueue.size() < 64) clientSpecialAttackMessageQueue.push(playerID);
 	clientSpecialAttackMessageQueueLock.release();
 
 	return 1;
@@ -1927,6 +2444,9 @@ void handleClientSpecialAttackMessage()
 		clientSpecialAttackMessageQueue.pop();
 		clientSpecialAttackMessageQueueLock.release();
 
+		const auto player = playerMap.find(playerID);
+		if (!isHost || !hasConnected || playerManagerInstanceVar == nullptr || player == playerMap.end() ||
+			TeamRevives::IsDowned(playerID) || !g_ModuleInterface->CallBuiltin("instance_exists", {player->second}).ToBoolean()) continue;
 		RValue returnVal;
 		RValue paused = getInstanceVariable(playerManagerInstanceVar, GML_paused);
 		if (!paused.ToBoolean())
@@ -1934,8 +2454,13 @@ void handleClientSpecialAttackMessage()
 			RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 			swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
 
-			// Seems like it's okay even if the Self variable is the playerManager
-			origExecuteSpecialAttackScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
+            auto inputManager=g_ModuleInterface->CallBuiltin("instance_find",{objInputManagerIndex,0});
+            auto* nativeInput=inputManager.ToInstance();
+            if (nativeInput) {
+                DuetSpecials::BeginSpecial(playerID);
+                origExecuteSpecialAttackScript(nativeInput,nullptr,returnVal,0,nullptr);
+                DuetSpecials::EndSpecial(playerID);
+            }
 
 			swapPlayerDataPop(playerManagerInstanceVar, attackController);
 		}
@@ -2142,9 +2667,9 @@ void handleVFXUpdateMessage()
 
 int receiveInteractableCreateMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageInteractableCreate curMessage = messageInteractableCreate();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 
 	interactableCreateMessageQueueLock.acquire();
 	interactableCreateMessageQueue.push(curMessage);
@@ -2177,13 +2702,15 @@ void handleInteractableCreateMessage()
 			break;
 		}
 		case 1: // holoAnvil
-		{
-			interactableMap[data.id] = g_ModuleInterface->CallBuiltin("instance_create_depth", { data.xPos, data.yPos, -15000, objHoloAnvilIndex });
-			break;
-		}
 		case 2: // goldenAnvil
 		{
-			interactableMap[data.id] = g_ModuleInterface->CallBuiltin("instance_create_depth", { data.xPos, data.yPos, -15000, objGoldenAnvilIndex });
+			const auto existing = interactableMap.find(data.id);
+			if (existing != interactableMap.end() &&
+				g_ModuleInterface->CallBuiltin("instance_exists", { existing->second }).ToBoolean()) break;
+			const auto anvil = g_ModuleInterface->CallBuiltin("instance_create_depth", {
+				data.xPos, data.yPos, -15000, data.type == 1 ? objHoloAnvilIndex : objGoldenAnvilIndex });
+			setInstanceVariable(anvil, GML_interactableMapIndex, static_cast<double>(data.id));
+			interactableMap[data.id] = anvil;
 			break;
 		}
 		case 3: // goldenHammer
@@ -2193,6 +2720,13 @@ void handleInteractableCreateMessage()
 		}
 		case 4: // stamp
 		{
+            const auto existing=interactableMap.find(data.id);
+            if (existing!=interactableMap.end() && g_ModuleInterface->CallBuiltin("instance_exists",{existing->second}).ToBoolean()) {
+                setInstanceVariable(existing->second,GML_x,RValue(data.xPos));
+                setInstanceVariable(existing->second,GML_y,RValue(data.yPos));
+                setInstanceVariable(existing->second,GML_sprite_index,RValue(static_cast<double>(data.spriteIndex)));
+                break;
+            }
 			RValue stickerInstance = g_ModuleInterface->CallBuiltin("instance_create_depth", { data.xPos, data.yPos, -15000, objStickerIndex });
 			interactableMap[data.id] = stickerInstance;
 			setInstanceVariable(stickerInstance, GML_sprite_index, RValue(static_cast<double>(data.spriteIndex)));
@@ -2206,9 +2740,9 @@ void handleInteractableCreateMessage()
 
 int receiveInteractableDeleteMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageInteractableDelete curMessage = messageInteractableDelete();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 
 	interactableDeleteMessageQueueLock.acquire();
 	interactableDeleteMessageQueue.push(curMessage);
@@ -2231,25 +2765,16 @@ void handleInteractableDeleteMessage()
 		interactableDeleteMessageQueue.pop();
 		interactableDeleteMessageQueueLock.release();
 
-		switch (curMessage.type)
-		{
-		case 0: // holoBox
-		{
-			g_ModuleInterface->CallBuiltin("instance_destroy", { interactableMap[curMessage.id] });
-			interactableMap.erase(curMessage.id);
-			break;
-		}
-		case 1: // holoAnvil
-		case 2: // goldenAnvil
-		case 3: // goldenHammer
-		case 4: // stamp
-		{
-			RValue destroyMethod = getInstanceVariable(interactableMap[curMessage.id], GML_Destroy);
-			RValue destroyArr = g_ModuleInterface->CallBuiltin("array_create", { RValue(0.0) });
-			g_ModuleInterface->CallBuiltin("method_call", { destroyMethod, destroyArr });
-			break;
-		}
-		}
+        if (curMessage.type<0 || curMessage.type>4) continue;
+        const auto found=interactableMap.find(curMessage.id);
+        if (found==interactableMap.end()) continue;
+        const auto instance=found->second;
+        interactableMap.erase(found);
+        if (!g_ModuleInterface->CallBuiltin("instance_exists",{instance}).ToBoolean()) continue;
+        const auto method=curMessage.type==0 ? RValue() : getInstanceVariable(instance,GML_Destroy);
+        if (g_ModuleInterface->CallBuiltin("is_method",{method}).ToBoolean())
+            g_ModuleInterface->CallBuiltin("method_call",{method,g_ModuleInterface->CallBuiltin("array_create",{0})});
+        else g_ModuleInterface->CallBuiltin("instance_destroy",{instance});
 	} while (true);
 }
 
@@ -2264,6 +2789,7 @@ int receiveInteractablePlayerInteractedMessage(uint32_t playerID)
 {
 	messageInteractablePlayerInteracted curMessage = messageInteractablePlayerInteracted();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 
 	interactablePlayerInteractedMessageQueueLock.acquire();
 	interactablePlayerInteractedMessageQueue.push(curMessage);
@@ -2289,6 +2815,14 @@ void handleInteractablePlayerInteractedMessage()
 		// Can probably skip pausing the clients since the host will be paused anyways
 		if (curMessage.m_playerID == clientID)
 		{
+            if (!playerManagerInstanceVar) continue;
+            // Reliable creation can arrive after the earlier create-queue pump.
+            handleInteractableCreateMessage();
+            const auto found=interactableMap.find(curMessage.id);
+            if (found==interactableMap.end() || !g_ModuleInterface->CallBuiltin("instance_exists",{found->second}).ToBoolean()) {
+                sendInteractFinishedMessage(0);
+                continue;
+            }
 			RValue returnVal;
 			setInstanceVariable(playerManagerInstanceVar, GML_paused, RValue(false));
 			unsetPauseMenu();
@@ -2298,9 +2832,8 @@ void handleInteractablePlayerInteractedMessage()
 				{
 					currentAnvilRolledMods.clear();
 					isClientUsingAnvil = true;
-					RValue anvilInstance = interactableMap[curMessage.id];
-					RValue** args = new RValue*[1];
-					args[0] = &anvilInstance;
+					RValue anvilInstance = found->second;
+					RValue* args[] = {&anvilInstance};
 					origGetAnvilScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 					setInstanceVariable(playerManagerInstanceVar, GML_anvilID, RValue(-1));
 					break;
@@ -2308,9 +2841,8 @@ void handleInteractablePlayerInteractedMessage()
 				case 2: // goldenAnvil
 				{
 					isClientUsingGoldenAnvil = true;
-					RValue anvilInstance = interactableMap[curMessage.id];
-					RValue** args = new RValue*[1];
-					args[0] = &anvilInstance;
+					RValue anvilInstance = found->second;
+					RValue* args[] = {&anvilInstance};
 					origGetGoldenAnvilScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 					setInstanceVariable(playerManagerInstanceVar, GML_anvilID, RValue(-1));
 					break;
@@ -2324,6 +2856,7 @@ int receiveStickerPlayerInteractedMessage(uint32_t playerID)
 {
 	messageStickerPlayerInteracted curMessage = messageStickerPlayerInteracted();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 
 	stickerPlayerInteractedMessageQueueLock.acquire();
 	stickerPlayerInteractedMessageQueue.push(curMessage);
@@ -2349,19 +2882,29 @@ void handleStickerPlayerInteractedMessage()
 		// Can probably skip pausing the clients since the host will be paused anyways
 		if (curMessage.m_playerID == clientID)
 		{
+            if (!playerManagerInstanceVar) continue;
+            // Reliable creation can arrive after the earlier create-queue pump.
+            handleInteractableCreateMessage();
+            const auto found=interactableMap.find(curMessage.id);
+            if (found==interactableMap.end() || !g_ModuleInterface->CallBuiltin("instance_exists",{found->second}).ToBoolean()) {
+                sendInteractFinishedMessage(0);
+                continue;
+            }
 			RValue returnVal;
 			setInstanceVariable(playerManagerInstanceVar, GML_paused, RValue(false));
 			unsetPauseMenu();
-			isClientUsingStamp = true;
-			RValue stickerInstance = interactableMap[curMessage.id];
+			RValue stickerInstance = found->second;
 			setInstanceVariable(playerManagerInstanceVar, GML_stickerID, stickerInstance);
 			setInstanceVariable(stickerInstance, GML_stickerID, RValue(curMessage.stickerID));
 			RValue stickersMap = getInstanceVariable(playerManagerInstanceVar, GML_STICKERS);
 			RValue stickerData = g_ModuleInterface->CallBuiltin("ds_map_find_value", { stickersMap, curMessage.stickerID.c_str() });
+            if (stickerData.m_Kind!=VALUE_OBJECT) { sendInteractFinishedMessage(0);continue; }
+            isClientUsingStamp = true;
+            localStampChoice = false;
+			setInstanceVariable(playerManagerInstanceVar, GML_usedSticker, false);
 			setInstanceVariable(stickerInstance, GML_stickerData, stickerData);
 			g_ModuleInterface->CallBuiltin("variable_global_set", { "collectedSticker", stickerData });
-			RValue** args = new RValue*[1];
-			args[0] = &stickerInstance;
+			RValue* args[] = {&stickerInstance};
 			origGetStickerScript(playerManagerInstanceVar, nullptr, returnVal, 1, args);
 		}
 	} while (true);
@@ -2371,6 +2914,7 @@ int receiveBoxPlayerInteractedMessage(uint32_t playerID)
 {
 	messageBoxPlayerInteracted curMessage = messageBoxPlayerInteracted();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 
 	boxPlayerInteractedMessageQueueLock.acquire();
 	boxPlayerInteractedMessageQueue.push(curMessage);
@@ -2393,144 +2937,70 @@ void handleBoxPlayerInteractedMessage()
 		boxPlayerInteractedMessageQueue.pop();
 		boxPlayerInteractedMessageQueueLock.release();
 
-		g_ModuleInterface->CallBuiltin("instance_destroy", { interactableMap[curMessage.id] });
-		interactableMap.erase(curMessage.id);
+        const auto found=interactableMap.find(curMessage.id);
+        if (found!=interactableMap.end()) {
+            if (g_ModuleInterface->CallBuiltin("instance_exists",{found->second}).ToBoolean())
+                g_ModuleInterface->CallBuiltin("instance_destroy",{found->second});
+            interactableMap.erase(found);
+        }
 
 		// Can probably skip pausing the clients since the host will be paused anyways
 		if (curMessage.m_playerID == clientID)
 		{
-			RValue returnVal;
-			setInstanceVariable(playerManagerInstanceVar, GML_paused, RValue(false));
-			unsetPauseMenu();
-			isClientUsingBox = true;
-			origGetBoxScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
-			if (curMessage.isSuperBox == 1)
-			{
-				RValue randomWeaponArr = g_ModuleInterface->CallBuiltin("array_create", { 1 });
-				setInstanceVariable(playerManagerInstanceVar, GML_superBox, RValue(true));
-				setInstanceVariable(playerManagerInstanceVar, GML_boxItemAmount, RValue(1.0));
-
-				RValue optionStruct;
-				g_RunnerInterface.StructCreate(&optionStruct);
-				levelUpOption superItem = curMessage.randomWeapons[0];
-
-				// Need to do this since the super item check only checks from the items map
-				RValue itemsMap = getInstanceVariable(playerManagerInstanceVar, GML_ITEMS);
-				RValue curItem = g_ModuleInterface->CallBuiltin("ds_map_find_value", { itemsMap, superItem.optionID.c_str() });
-				setInstanceVariable(curItem, GML_becomeSuper, RValue(true));
-				setInstanceVariable(curItem, GML_optionIcon_Normal, RValue(superItem.optionIcon));
-				setInstanceVariable(curItem, GML_optionIcon, RValue(superItem.optionIcon_Super));
-
-				setInstanceVariable(optionStruct, GML_optionIcon, RValue(superItem.optionIcon_Super));
-				setInstanceVariable(optionStruct, GML_optionIcon_Normal, RValue(superItem.optionIcon));
-				setInstanceVariable(optionStruct, GML_optionType, RValue(superItem.optionType));
-				setInstanceVariable(optionStruct, GML_optionName, RValue(superItem.optionName));
-				setInstanceVariable(optionStruct, GML_optionID, RValue(superItem.optionID));
-				setInstanceVariable(optionStruct, GML_optionIcon_Super, RValue(superItem.optionIcon_Super));
-				if (superItem.optionDescription.size() == 1)
-				{
-					setInstanceVariable(optionStruct, GML_optionDescription, RValue(superItem.optionDescription[0]));
-				}
-				else
-				{
-					int optionDescriptionSize = static_cast<int>(superItem.optionDescription.size());
-					RValue optionDescriptionArr = g_ModuleInterface->CallBuiltin("array_create", { optionDescriptionSize });
-					for (int i = 0; i < optionDescriptionSize; i++)
-					{
-						optionDescriptionArr[i] = superItem.optionDescription[i].c_str();
-					}
-					setInstanceVariable(optionStruct, GML_optionDescription, optionDescriptionArr);
-				}
-				setInstanceVariable(optionStruct, GML_attackID, RValue(""));
-				setInstanceVariable(optionStruct, GML_becomeSuper, RValue(true));
-				setInstanceVariable(optionStruct, GML_itemType, RValue(""));
-				setInstanceVariable(optionStruct, GML_weaponType, RValue(""));
-				// TODO: Check if this is correct in all cases. Not really sure if there is a difference between id and optionID
-				setInstanceVariable(optionStruct, GML_id, RValue(superItem.optionID));
-				randomWeaponArr[0] = optionStruct;
-
-				setInstanceVariable(playerManagerInstanceVar, GML_randomWeapon, randomWeaponArr);
-			}
-			else
-			{
-				setInstanceVariable(playerManagerInstanceVar, GML_superBox, RValue(false));
-				int boxItemAmount = static_cast<int>(curMessage.boxItemAmount);
-				setInstanceVariable(playerManagerInstanceVar, GML_boxItemAmount, RValue(static_cast<double>(boxItemAmount)));
-				RValue randomWeaponArr = g_ModuleInterface->CallBuiltin("array_create", { boxItemAmount });
-
-				for (int i = 0; i < boxItemAmount; i++)
-				{
-					RValue optionStruct;
-					g_RunnerInterface.StructCreate(&optionStruct);
-					levelUpOption superItem = curMessage.randomWeapons[i];
-					setInstanceVariable(optionStruct, GML_optionIcon, RValue(superItem.optionIcon));
-					setInstanceVariable(optionStruct, GML_optionType, RValue(superItem.optionType));
-					setInstanceVariable(optionStruct, GML_optionName, RValue(superItem.optionName));
-					setInstanceVariable(optionStruct, GML_optionID, RValue(superItem.optionID));
-					if (superItem.optionDescription.size() == 1)
-					{
-						setInstanceVariable(optionStruct, GML_optionDescription, RValue(superItem.optionDescription[0]));
-					}
-					else
-					{
-						int optionDescriptionSize = static_cast<int>(superItem.optionDescription.size());
-						RValue optionDescriptionArr = g_ModuleInterface->CallBuiltin("array_create", { optionDescriptionSize });
-						for (int i = 0; i < optionDescriptionSize; i++)
-						{
-							optionDescriptionArr[i] = superItem.optionDescription[i].c_str();
-						}
-						setInstanceVariable(optionStruct, GML_optionDescription, optionDescriptionArr);
-					}
-					setInstanceVariable(optionStruct, GML_attackID, RValue(""));
-					setInstanceVariable(optionStruct, GML_becomeSuper, RValue(false));
-					setInstanceVariable(optionStruct, GML_itemType, RValue(""));
-					setInstanceVariable(optionStruct, GML_weaponType, RValue(""));
-					randomWeaponArr[i] = optionStruct;
-				}
-
-				setInstanceVariable(playerManagerInstanceVar, GML_randomWeapon, randomWeaponArr);
-			}
+            if (!playerManagerInstanceVar) continue;
+            if (curMessage.boxItemAmount<1 || curMessage.boxItemAmount>3) { sendInteractFinishedMessage(0);continue; }
+            if (!std::isfinite(curMessage.coinRate) || curMessage.coinRate < 0 || curMessage.coinRate > 10000 ||
+                !std::isfinite(curMessage.revealedCoins) || curMessage.revealedCoins < -1) {
+                sendInteractFinishedMessage(0);
+                continue;
+            }
+            unsetPauseMenu();
+            isClientPaused = true;
+            isClientUsingBox = true;
+            boxCanPass = canPassBox(curMessage, clientID);
+            const auto actor = playerMap.find(clientID);
+            if (actor != playerMap.end()) setInstanceVariable(actor->second, GML_canControl, false);
+            markSuperBoxItem(curMessage, clientID, true);
+            startSavedBox(curMessage);
 		}
 	} while (true);
 }
 
 int receiveInteractFinishedMessage(uint32_t playerID)
 {
-	interactFinishedMessageQueueLock.acquire();
-	hasInteractFinishedMessage = true;
-	interactFinishedMessageQueueLock.release();
-	return 1;
+    interactFinishedMessageQueueLock.acquire();
+    if (finishedInteractionPlayers.size() < 8) finishedInteractionPlayers.push(playerID);
+    interactFinishedMessageQueueLock.release();
+    return 1;
 }
 
 void handleInteractFinishedMessage()
 {
-	do
-	{
-		interactFinishedMessageQueueLock.acquire();
-		if (!hasInteractFinishedMessage)
-		{
-			interactFinishedMessageQueueLock.release();
-			break;
-		}
-		hasInteractFinishedMessage = false;
-		interactFinishedMessageQueueLock.release();
-
-		hasClientFinishedInteracting = true;
-		unpauseHost();
-
-		// TODO: Check to make sure this doesn't cause any issues
-		if (isClientUsingStamp)
-		{
-			setInstanceVariable(playerManagerInstanceVar, GML_usedSticker, RValue(true));
-		}
-	} while (true);
+    // Wait one game tick after observing Finish: earlier reliable choice
+    // packets may have arrived just after their handler ran this tick.
+    const auto previous=readyInteractionFinish;
+    readyInteractionFinish=UINT32_MAX;
+    if (validRemoteReward(previous, remoteReward.kind)) {
+        const bool stamp=remoteReward.kind==4;
+        hasClientFinishedInteracting=true;
+        unpauseHost();
+        if (stamp && playerManagerInstanceVar) setInstanceVariable(playerManagerInstanceVar,GML_usedSticker,RValue(true));
+    }
+    std::queue<uint32_t> finished;
+    interactFinishedMessageQueueLock.acquire();
+    finished.swap(finishedInteractionPlayers);
+    interactFinishedMessageQueueLock.release();
+    while (!finished.empty()) {
+        if (validRemoteReward(finished.front(),remoteReward.kind)) readyInteractionFinish=finished.front();
+        finished.pop();
+    }
 }
 
 int receiveBoxTakeOptionMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageBoxTakeOption curMessage = messageBoxTakeOption();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	curMessage.m_playerID = playerID;
 
 	boxTakeOptionMessageQueueLock.acquire();
@@ -2555,28 +3025,30 @@ void handleBoxTakeOptionMessage()
 		boxTakeOptionMessageQueueLock.release();
 
 		uint32_t playerID = curMessage.m_playerID;
-		RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
+		if (!validRemoteReward(playerID,0)) continue;
+        const int slot=curMessage.boxItemNum==100 ? 0 : static_cast<unsigned char>(curMessage.boxItemNum);
+        if (!openBox || slot>=remoteReward.boxCount || slot>=3 || openBox->randomWeapons[slot].optionID.empty() ||
+            (remoteReward.choices & (1u<<slot)) || (curMessage.boxItemNum==100 && !remoteReward.superBox)) continue;
+        remoteReward.choices |= 1u<<slot;
 
 		// Special case if the client drops a super weapon to unset the super flag for the item
 		if (curMessage.boxItemNum == 100)
 		{
-			RValue itemsMap = playerItemsMapMap[playerID];
-			RValue curItem = g_ModuleInterface->CallBuiltin("ds_map_find_value", { itemsMap, randomWeaponArr[0].optionID.c_str() });
-			setInstanceVariable(curItem, GML_becomeSuper, RValue(false));
-			setInstanceVariable(curItem, GML_optionIcon, getInstanceVariable(curItem, GML_optionIcon_Normal));
-			return;
+            markSuperBoxItem(*openBox, playerID, false);
+			continue;
 		}
 
-		levelUpPausedData curPausedData = levelUpPausedData(playerID, convertStringOptionTypeToEnum(randomWeaponArr[curMessage.boxItemNum].optionType.c_str()), randomWeaponArr[curMessage.boxItemNum].optionID.c_str());
+        const auto& offer = openBox->randomWeapons[slot];
+		levelUpPausedData curPausedData = levelUpPausedData(playerID, convertStringOptionTypeToEnum(offer.optionType.c_str()), offer.optionID.c_str());
 		levelUpPausedList.push_back(curPausedData);
 	} while (true);
 }
 
 int receiveAnvilChooseOptionMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageAnvilChooseOption curMessage = messageAnvilChooseOption();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	curMessage.m_playerID = playerID;
 
 	anvilChooseOptionMessageQueueLock.acquire();
@@ -2600,19 +3072,22 @@ void handleAnvilChooseOptionMessage()
 		anvilChooseOptionMessageQueue.pop();
 		anvilChooseOptionMessageQueueLock.release();
 		uint32_t playerID = curMessage.m_playerID;
+		const auto action = curMessage.anvilOptionType;
+		if (!validRemoteReward(playerID, 1) || remoteReward.choices ||
+			action < messageAnvilChooseOption::LevelUp || action > messageAnvilChooseOption::EnhanceFailed ||
+			curMessage.optionID.empty() || curMessage.optionID.size() > 128) continue;
+		const auto type = convertStringOptionTypeToEnum(curMessage.optionType.c_str());
+		if (type == optionType_NONE) continue;
 
-		if (curMessage.anvilOptionType == 0)
+		if (action != messageAnvilChooseOption::LevelUp)
 		{
-			levelUpPausedData curPausedData = levelUpPausedData(playerID, convertStringOptionTypeToEnum(curMessage.optionType.c_str()), curMessage.optionID.c_str());
-			levelUpPausedList.push_back(curPausedData);
+			const double coins = g_ModuleInterface->CallBuiltin("variable_global_get", { "currentRunMoneyGained" }).ToDouble();
+			if (curMessage.coinCost > coins) continue;
+			g_ModuleInterface->CallBuiltin("variable_global_set", { "currentRunMoneyGained", coins - curMessage.coinCost });
 		}
-		else if (curMessage.anvilOptionType == 1)
-		{
-			levelUpPausedData curPausedData = levelUpPausedData(playerID, convertStringOptionTypeToEnum(curMessage.optionType.c_str()), curMessage.optionID.c_str());
-			levelUpPausedList.push_back(curPausedData);
-			double updatedMoney = g_ModuleInterface->CallBuiltin("variable_global_get", { "currentRunMoneyGained" }).ToDouble() - curMessage.coinCost;
-			g_ModuleInterface->CallBuiltin("variable_global_set", { "currentRunMoneyGained", updatedMoney });
-		}
+		if (action != messageAnvilChooseOption::EnhanceFailed)
+			levelUpPausedList.emplace_back(playerID, type, curMessage.optionID);
+		remoteReward.choices = 1;
 		setInstanceVariable(playerManagerInstanceVar, GML_usedAnvil, RValue(true));
 	} while (true);
 }
@@ -2651,9 +3126,9 @@ void handleClientGainMoneyMessage()
 
 int receiveClientAnvilEnchantMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageClientAnvilEnchant curMessage = messageClientAnvilEnchant();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	curMessage.m_playerID = playerID;
 
 	clientAnvilEnchantMessageQueueLock.acquire();
@@ -2678,6 +3153,8 @@ void handleClientAnvilEnchantMessage()
 		clientAnvilEnchantMessageQueueLock.release();
 
 		uint32_t playerID = curMessage.m_playerID;
+        if (!validRemoteReward(playerID,1) || remoteReward.choices || curMessage.coinCost<0 || curMessage.optionID.empty() || curMessage.optionID.size()>128 || curMessage.gainedMods.empty() || curMessage.gainedMods.size()>8) continue;
+        remoteReward.choices = 1;
 		levelUpPausedData curPausedData = levelUpPausedData(playerID, optionType_Enchant, curMessage.optionID.c_str(), curMessage.gainedMods);
 		levelUpPausedList.push_back(curPausedData);
 
@@ -2690,9 +3167,9 @@ void handleClientAnvilEnchantMessage()
 
 int receiveStickerChooseOptionMessage(uint32_t playerID)
 {
-	RValue returnVal;
 	messageStickerChooseOption curMessage = messageStickerChooseOption();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	curMessage.m_playerID = playerID;
 
 	stickerChooseOptionMessageQueueLock.acquire();
@@ -2721,9 +3198,14 @@ void handleStickerChooseOptionMessage()
 		stickerChooseOptionMessageQueue.pop();
 		stickerChooseOptionMessageQueueLock.release();
 
-		RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 		uint32_t playerID = curMessage.m_playerID;
-		swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
+        const auto stickers=currentStickersMap.find(playerID);
+        if (!validRemoteReward(playerID,4) || stickers==currentStickersMap.end() ||
+            stickers->second.m_Kind!=VALUE_ARRAY || g_ModuleInterface->CallBuiltin("array_length",{stickers->second}).ToInt32()<3 ||
+            curMessage.stickerOption<0 || curMessage.stickerOption>3 ||
+            curMessage.stickerOptionType<0 || curMessage.stickerOptionType>2 ||
+            (curMessage.stickerOptionType==1 && curMessage.stickerOption==0)) continue;
+		remoteReward.choices = 1;
 		switch (curMessage.stickerOptionType)
 		{
 			case 0:
@@ -2731,12 +3213,14 @@ void handleStickerChooseOptionMessage()
 				// take stamp/level up
 				RValue stickersMap = getInstanceVariable(playerManagerInstanceVar, GML_STICKERS);
 				RValue stickerData = g_ModuleInterface->CallBuiltin("ds_map_find_value", { stickersMap, collidedStickerID.c_str() });
-				RValue currentStickersArr = currentStickersMap[playerID];
-				if (curMessage.stickerOption == 0)
+				if (stickerData.m_Kind!=VALUE_OBJECT) break;
+				RValue currentStickersArr = stickers->second;
+				if (curMessage.stickerOption != 0)
 				{
 					if (currentStickersArr[curMessage.stickerOption - 1].m_Kind == VALUE_OBJECT)
 					{
 						RValue levelUpMethod = getInstanceVariable(currentStickersArr[curMessage.stickerOption - 1], GML_LevelUp);
+						if (!g_ModuleInterface->CallBuiltin("is_method",{levelUpMethod}).ToBoolean()) break;
 						RValue levelUpArr = g_ModuleInterface->CallBuiltin("array_create", { RValue(0.0) });
 						g_ModuleInterface->CallBuiltin("method_call", { levelUpMethod, levelUpArr });
 					}
@@ -2769,7 +3253,7 @@ void handleStickerChooseOptionMessage()
 					RValue stickersMap = getInstanceVariable(playerManagerInstanceVar, GML_STICKERS);
 					stickerData = g_ModuleInterface->CallBuiltin("ds_map_find_value", { stickersMap, collidedStickerID.c_str() });
 				}
-				RValue currentStickersArr = currentStickersMap[playerID];
+				RValue currentStickersArr = stickers->second;
 				RValue currentSticker = currentStickersArr[curMessage.stickerOption - 1];
 				if (currentSticker.m_Kind == VALUE_OBJECT)
 				{
@@ -2795,15 +3279,17 @@ void handleStickerChooseOptionMessage()
 				if (curMessage.stickerOption == 0)
 				{
 					RValue collectedSticker = g_ModuleInterface->CallBuiltin("variable_global_get", { "collectedSticker" });
-					stickerLevel = static_cast<int>(lround(getInstanceVariable(collectedSticker, GML_level).ToDouble()));
+					if (collectedSticker.m_Kind!=VALUE_OBJECT) break;
+                    stickerLevel = static_cast<int>(lround(getInstanceVariable(collectedSticker, GML_level).ToDouble()));
 					collidedStickerID = "";
 					g_ModuleInterface->CallBuiltin("variable_global_set", { "collectedSticker", -1.0 });
 				}
 				else
 				{
-					RValue currentStickersArr = currentStickersMap[playerID];
+					RValue currentStickersArr = stickers->second;
 					RValue currentSticker = currentStickersArr[curMessage.stickerOption - 1];
-					stickerLevel = static_cast<int>(lround(getInstanceVariable(currentSticker, GML_level).ToDouble()));
+					if (currentSticker.m_Kind!=VALUE_OBJECT) break;
+                    stickerLevel = static_cast<int>(lround(getInstanceVariable(currentSticker, GML_level).ToDouble()));
 
 					currentStickersArr[curMessage.stickerOption - 1] = -1.0;
 				}
@@ -2814,7 +3300,6 @@ void handleStickerChooseOptionMessage()
 				break;
 			}
 		}
-		swapPlayerDataPop(playerManagerInstanceVar, attackController);
 	} while (true);
 }
 
@@ -2822,6 +3307,7 @@ int receiveChooseCollabMessage(uint32_t playerID)
 {
 	messageChooseCollab curMessage = messageChooseCollab();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
 	curMessage.m_playerID = playerID;
 
 	chooseCollabMessageQueueLock.acquire();
@@ -2846,6 +3332,8 @@ void handleChooseCollabMessage()
 		chooseCollabMessageQueueLock.release();
 
 		uint32_t playerID = curMessage.m_playerID;
+        if (!validRemoteReward(playerID,2) || remoteReward.choices || curMessage.collab.optionID.empty() || curMessage.collab.optionID.size()>128) continue;
+        remoteReward.choices = 1;
 		levelUpOption curOption = curMessage.collab;
 
 		levelUpPausedData curPausedData = levelUpPausedData(playerID, convertStringOptionTypeToEnum(curOption.optionType.c_str()), curOption.optionID.c_str());
@@ -2907,6 +3395,10 @@ int receiveCharDataMessage(uint32_t playerID)
 {
 	messageCharData curMessage = messageCharData();
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen <= 0) return curMessageLen;
+	if ((isHost && curMessage.m_playerID != playerID) ||
+		static_cast<unsigned char>(curMessage.playerData.support) >= SupportItems::Count)
+		return curMessageLen;
 
 	charDataMessageQueueLock.acquire();
 	charDataMessageQueue.push(curMessage);
@@ -3027,6 +3519,12 @@ void handleHostHasUnpaused()
 	if (receivedHostHasUnpaused)
 	{
 		hasHostPaused = false;
+        if (guestWaitingAfterPass && playerManagerInstanceVar && !isClientPaused) {
+            setInstanceVariable(playerManagerInstanceVar, GML_paused, false);
+            const auto actor = playerMap.find(clientID);
+            if (actor != playerMap.end()) setInstanceVariable(actor->second, GML_canControl, true);
+        }
+        guestWaitingAfterPass = false;
 	}
 	receivedHostHasUnpaused = false;
 	hostHasUnpausedQueueLock.release();
@@ -3071,9 +3569,14 @@ int receiveHoldLevelUpClientChoiceMessage(uint32_t playerID)
 {
 	messageHoldLevelUpClientChoice curMessage = messageHoldLevelUpClientChoice();
 	curMessage.m_playerID = playerID;
+	const uint64_t generation = currentOptionsGeneration(playerID);
 	int curMessageLen = curMessage.receiveMessage(playerID);
+	if (curMessageLen != 1) return curMessageLen <= 0 ? curMessageLen : -1;
+	if (!LevelUpChoiceValidation::ValidByte(curMessage.levelUpOption, false)) return curMessageLen;
+	if (generation == 0) return curMessageLen;
 	holdLevelUpClientChoiceMessageQueueLock.acquire();
-	holdLevelUpClientChoiceMessageQueue.push(curMessage);
+	if (holdLevelUpClientChoiceMessageQueue.size() < maxQueuedLevelUpChoices)
+		holdLevelUpClientChoiceMessageQueue.push({ curMessage, generation });
 	holdLevelUpClientChoiceMessageQueueLock.release();
 
 	return curMessageLen;
@@ -3089,17 +3592,37 @@ void handleHoldLevelUpClientChoiceMessage()
 			holdLevelUpClientChoiceMessageQueueLock.release();
 			break;
 		}
-		messageHoldLevelUpClientChoice curMessage = holdLevelUpClientChoiceMessageQueue.front();
+		const auto queued = holdLevelUpClientChoiceMessageQueue.front();
+		messageHoldLevelUpClientChoice curMessage = queued.message;
 		holdLevelUpClientChoiceMessageQueue.pop();
 		holdLevelUpClientChoiceMessageQueueLock.release();
 
 		uint32_t playerID = curMessage.m_playerID;
-		int levelUpOption = curMessage.levelUpOption;
+		const auto index = static_cast<unsigned char>(curMessage.levelUpOption);
+		const auto names = levelUpOptionNamesMap.find(playerID);
+		if (index >= 4 || names == levelUpOptionNamesMap.end()) continue;
+		const auto& [type, name] = names->second.optionArr[index];
+		if (name.empty() || type == optionType_NONE || type == optionType_Consumable) continue;
+		if (!acceptClientChoice(playerID, queued.generation, curMessage.levelUpOption,
+			LevelUpChoiceValidation::Kind::Hold)) continue;
 		RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 
 		swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
 
 		RValue options = getInstanceVariable(playerManagerInstanceVar, GML_options);
+		if (options.m_Kind == VALUE_ARRAY &&
+			index < g_ModuleInterface->CallBuiltin("array_length", { options }).ToInt32())
+		{
+			const RValue selected = options[index];
+			if (selected.m_Kind == VALUE_OBJECT)
+			{
+				const auto previous = g_ModuleInterface->CallBuiltin("variable_global_get", { "holdingOption" });
+				if (previous.m_Kind == VALUE_OBJECT)
+					setInstanceVariable(previous, GML_holdingOption, false);
+				setInstanceVariable(selected, GML_holdingOption, true);
+				g_ModuleInterface->CallBuiltin("variable_global_set", { "holdingOption", selected });
+			}
+		}
 
 		swapPlayerDataPop(playerManagerInstanceVar, attackController);
 	} while (true);
@@ -3352,6 +3875,14 @@ int receiveMessage(uint32_t playerID)
 		{
 			return receiveEmoteMessage(playerID);
 		}
+		case MESSAGE_TEAM_SNAPSHOT:
+		{
+			return TeamSync::Receive(playerID);
+		}
+		case MESSAGE_TEAM_ACTION:
+		{
+			return TeamSync::ReceiveAction(playerID);
+		}
 	}
 	DbgPrintEx(LOG_SEVERITY_ERROR, "Unknown message type received %d", messageType[0]);
 	return -1;
@@ -3510,7 +4041,7 @@ int sendAllInstanceDeleteMessage()
 
 int sendAllClientPlayerDataMessage()
 {
-	const int inputMessageLen = sizeof(messageClientPlayerData) + 1;
+	const int inputMessageLen = messageClientPlayerData::payloadLength + 1;
 	char inputMessage[inputMessageLen];
 
 	for (auto& curPlayer : playerMap)
@@ -3545,6 +4076,7 @@ int sendAllClientPlayerDataMessage()
 		}
 		char truncatedImageIndex = static_cast<char>(getInstanceVariable(curPlayerInstance, GML_image_index).ToDouble());
 		playerData curData(xPos, yPos, imageXScale, imageYScale, direction, spriteIndex, curHP, maxHP, curAttack, curSpeed, curCrit, curHaste, curPickupRange, specialMeter, truncatedImageIndex, curPlayer.first);
+		curData.supportTime = SupportItems::Remaining(curPlayer.first);
 		messageClientPlayerData sendMessage = messageClientPlayerData(curData);
 		sendMessage.serialize(inputMessage);
 		for (auto& curClientIDMapping : clientIDToSteamIDMap)
@@ -3799,6 +4331,9 @@ int sendClientLevelUpOptionsMessage(uint32_t playerID)
 
 
 	clientNumberMessage.serialize(inputMessage);
+	// Publish the receive-side ticket before the client can answer this menu.
+	// Every refresh invalidates already queued choices for the previous options.
+	beginClientOptions(playerID);
 	int sentLen = sendBytesToPlayer(playerID, inputMessage, static_cast<int>(inputMessageLen), NETWORKING_MESSAGE_USING_TCP);
 
 	delete[] inputMessage;
@@ -3964,6 +4499,7 @@ int sendAllInteractableDeleteMessage(short id, char type)
 
 int sendAllInteractablePlayerInteractedMessage(uint32_t playerID, short id, char type)
 {
+    if (isHost && playerID != 0 && (type==1 || type==2)) remoteReward={playerID,type};
 	messageInteractablePlayerInteracted curMessage = messageInteractablePlayerInteracted(playerID, id, type);
 	const int messageBufferLen = static_cast<int>(sizeof(messageInteractablePlayerInteracted) + 1);
 	char messageBuffer[messageBufferLen];
@@ -3978,22 +4514,8 @@ int sendAllInteractablePlayerInteractedMessage(uint32_t playerID, short id, char
 
 int sendAllStickerPlayerInteractedMessage(uint32_t playerID, std::string stickerID, short id)
 {
+    if (isHost && playerID != 0) remoteReward={playerID,4};
 	messageStickerPlayerInteracted curMessage = messageStickerPlayerInteracted(stickerID, playerID, id);
-	int messageBufferLen = static_cast<int>(curMessage.getMessageSize());
-	char* messageBuffer = new char[messageBufferLen];
-	curMessage.serialize(messageBuffer);
-	// TODO: Should probably do something to check if it's unable to send to only some sockets
-	for (auto& curClientIDMapping : clientIDToSteamIDMap)
-	{
-		sendBytesToPlayer(curClientIDMapping.first, messageBuffer, messageBufferLen, NETWORKING_MESSAGE_USING_TCP);
-	}
-	delete[] messageBuffer;
-	return messageBufferLen;
-}
-
-int sendAllBoxPlayerInteractedMessage(uint32_t playerID, levelUpOption* levelUpOptionArr, short id, char boxItemAmount, char isSuperBox)
-{
-	messageBoxPlayerInteracted curMessage = messageBoxPlayerInteracted(levelUpOptionArr, playerID, id, boxItemAmount, isSuperBox);
 	int messageBufferLen = static_cast<int>(curMessage.getMessageSize());
 	char* messageBuffer = new char[messageBufferLen];
 	curMessage.serialize(messageBuffer);

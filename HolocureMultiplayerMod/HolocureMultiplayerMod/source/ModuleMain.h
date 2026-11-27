@@ -4,12 +4,12 @@
 
 #define MAJOR_VERSION_NUM 1
 #define MINOR_VERSION_NUM 4
-#define PATCH_VERSION_NUM 1
+#define PATCH_VERSION_NUM 12
 
 #define STRING2(x) #x
 #define STRING(x) STRING2(x)
 
-#define VERSION_NUM "v" STRING(MAJOR_VERSION_NUM) "." STRING(MINOR_VERSION_NUM) "." STRING(PATCH_VERSION_NUM)
+#define VERSION_NUM "v" STRING(MAJOR_VERSION_NUM) "." STRING(MINOR_VERSION_NUM) "." STRING(PATCH_VERSION_NUM) "-team-preview.3"
 #define MODNAME "Holocure Multiplayer Mod " VERSION_NUM 
 #define BROADCAST_PORT "27015"
 #define GAME_PORT "27016"
@@ -132,6 +132,7 @@
 	DO(itemBoxTakeOption) \
 	DO(currentBoxItem) \
 	DO(usedAnvil) \
+	DO(remainingUses) \
 	DO(anvilOption) \
 	DO(loadOutList) \
 	DO(level) \
@@ -143,6 +144,8 @@
 	DO(enhanceResult) \
 	DO(anvilID) \
 	DO(boxCoinGain) \
+	DO(boxCoinRate) \
+	DO(listOfWeaponsToPush) \
 	DO(gainedMods) \
 	DO(offeredMod) \
 	DO(optionIcon_Super) \
@@ -208,7 +211,10 @@
 	DO(food) \
 	DO(playerID) \
 	DO(isMoving) \
+	DO(isDashing) \
+	DO(dashDirection) \
 	DO(availableWeaponCollabs) \
+	DO(maxedWeapons) \
 	DO(weaponCollabs) \
 	DO(isPlayer) \
 	DO(origPlayerCreator) \
@@ -220,6 +226,11 @@
 	DO(holdMode) \
 	DO(holdingOption) \
 	DO(forceFullDataSend) \
+	DO(supportID) \
+	DO(supportCD) \
+	DO(supportTime) \
+	DO(itemCD) \
+	DO(OnApply) \
 
 #define MAKE_ENUM(VAR) GML_ ## VAR,
 enum VariableNames
@@ -241,6 +252,7 @@ extern YYRunnerInterface g_RunnerInterface;
 
 extern PFUNC_YYGMLScript origInputBindingSetScript;
 extern PFUNC_YYGMLScript origInputCheckScript;
+extern PFUNC_YYGMLScript origInputCheckPressedScript;
 extern PFUNC_YYGMLScript origInputSourceModeSetScript;
 extern PFUNC_YYGMLScript origInputSourceClearScript;
 extern PFUNC_YYGMLScript origInputJoinParamsSetScript;

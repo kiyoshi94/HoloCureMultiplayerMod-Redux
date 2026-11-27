@@ -1,6 +1,7 @@
 #pragma once
 #include "ModuleMain.h"
 #include "steam/steamtypes.h"
+#include <bit>
 
 enum MessageTypes : char
 {
@@ -52,6 +53,8 @@ enum MessageTypes : char
 	MESSAGE_KAELA_ORE_AMOUNT,
 	MESSAGE_HOLD_LEVEL_UP_CLIENT_CHOICE,
 	MESSAGE_EMOTE,
+	MESSAGE_TEAM_SNAPSHOT,
+	MESSAGE_TEAM_ACTION,
 	MESSAGE_INVALID
 };
 
@@ -691,6 +694,7 @@ struct playerData
 	short curHaste;
 	short curPickupRange;
 	short specialMeter;
+	short supportTime = 0;
 	char truncatedImageIndex;
 
 	playerData() : m_playerID(0), xPos(0), yPos(0), imageXScale(0), imageYScale(0), direction(0), spriteIndex(0), curHP(0), maxHP(0),
@@ -912,7 +916,9 @@ struct levelUpOption
 		writeStringToByteBuffer(messageBuffer, optionID, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, static_cast<short>(optionIcon), startBufferPos);
 		writeShortToByteBuffer(messageBuffer, static_cast<short>(optionIcon_Super), startBufferPos);
-		writeCharToByteBuffer(messageBuffer, weaponAndItemType, startBufferPos);
+		// The low bits are the category (0–4). The high bit marks an offered enchant.
+		const auto category = static_cast<unsigned char>(weaponAndItemType);
+		writeCharToByteBuffer(messageBuffer, static_cast<char>(category | (isModsListNew ? 0x80 : 0)), startBufferPos);
 	}
 
 	size_t getMessageSize()
@@ -1549,18 +1555,11 @@ struct messageBoxPlayerInteracted
 	short id;
 	char boxItemAmount;
 	char isSuperBox;
+	float coinRate = 0;
+	double revealedCoins = -1;
 
 	messageBoxPlayerInteracted() : id(0), m_playerID(0), boxItemAmount(0), isSuperBox(0)
 	{
-	}
-
-	messageBoxPlayerInteracted(levelUpOption* randomWeaponArr, uint32_t m_playerID, short id, char boxItemAmount, char isSuperBox) :
-		m_playerID(m_playerID), id(id), boxItemAmount(boxItemAmount), isSuperBox(isSuperBox)
-	{
-		for (int i = 0; i < 3; i++)
-		{
-			randomWeapons[i] = randomWeaponArr[i];
-		}
 	}
 
 	int receiveMessage(uint32_t playerID);
@@ -1578,6 +1577,10 @@ struct messageBoxPlayerInteracted
 		writeShortToByteBuffer(messageBuffer, id, startBufferPos);
 		writeCharToByteBuffer(messageBuffer, boxItemAmount, startBufferPos);
 		writeCharToByteBuffer(messageBuffer, isSuperBox, startBufferPos);
+		writeFloatToByteBuffer(messageBuffer, coinRate, startBufferPos);
+		const auto bits = std::bit_cast<uint64_t>(revealedCoins);
+		writeLongToByteBuffer(messageBuffer, static_cast<uint32_t>(bits >> 32), startBufferPos);
+		writeLongToByteBuffer(messageBuffer, static_cast<uint32_t>(bits), startBufferPos);
 	}
 
 	size_t getMessageSize()
@@ -1592,6 +1595,7 @@ struct messageBoxPlayerInteracted
 		curMessageSize += 2;
 		curMessageSize++;
 		curMessageSize++;
+		curMessageSize += 12;
 		return curMessageSize;
 	}
 };
@@ -1643,7 +1647,8 @@ struct messageAnvilChooseOption
 	std::string optionID;
 	std::string optionType;
 	uint32_t coinCost;
-	char anvilOptionType; // 0 is level up, 1 is enhance
+	enum Action : char { LevelUp = 0, Enhanced = 1, EnhanceFailed = 2 };
+	char anvilOptionType;
 
 	messageAnvilChooseOption() : m_playerID(0), coinCost(0), anvilOptionType(0)
 	{
@@ -1905,6 +1910,7 @@ struct lobbyPlayerData
 	std::string playerName;
 	short stageSprite;
 	char isReady;
+	char support = 0;
 
 	lobbyPlayerData() : isReady(0), stageSprite(-1)
 	{
@@ -1923,6 +1929,7 @@ struct lobbyPlayerData
 		writeStringToByteBuffer(messageBuffer, playerName, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, stageSprite, startBufferPos);
 		writeCharToByteBuffer(messageBuffer, isReady, startBufferPos);
+		writeCharToByteBuffer(messageBuffer, support, startBufferPos);
 	}
 
 	size_t getMessageSize()
@@ -1931,7 +1938,7 @@ struct lobbyPlayerData
 		curMessageSize += charName.size() + 2;
 		curMessageSize += playerName.size() + 2;
 		curMessageSize += 2;
-		curMessageSize++;
+		curMessageSize += 2;
 		return curMessageSize;
 	}
 };

@@ -9,12 +9,21 @@
 #include "NetworkFunctions.h"
 #include "SteamLobbyBrowser.h"
 #include "Button.h"
+#include "TestBridge.h"
+#include "TeamOverview.h"
+#include "TeamRunStats.h"
+#include "TeamSync.h"
+#include "TeamRevives.h"
+#include "DuetSpecials.h"
+#include "TeamLoot.h"
+#include "SupportItems.h"
 #include "steam/steam_api.h"
 #include <fstream>
 #include <iphlpapi.h>
 #include <semaphore>
 #include <thread>
 #include <numbers>
+#include <limits>
 
 extern menuGrid lanSessionMenuGrid;
 extern menuGrid lobbyMenuGrid;
@@ -57,7 +66,6 @@ std::unordered_map<ULONG, SOCKET> listenForClientSocketMap;
 bool isAnyInteracting = false;
 bool hasClientFinishedInteracting = true;
 
-levelUpOption randomWeaponArr[3]{};
 
 std::string collidedStickerID;
 
@@ -106,6 +114,10 @@ void drawTextOutline(CInstance* Self, double xPos, double yPos, std::string text
 }
 
 bool hasInitializedInputManagerSettings = false;
+void WaitingInputManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>&) {
+    if (IsWaitingForParty()) callbackManagerInterfacePtr->CancelOriginalFunction();
+}
+
 void InputManagerCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
 	if (!hasInitializedInputManagerSettings)
@@ -137,6 +149,7 @@ void PlayerMouse53After(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>
 
 void PlayerDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	TeamRevives::BeforePlayerDraw(std::get<0>(Args));
 	if (hasConnected && isHost)
 	{
 		CInstance* Self = std::get<0>(Args);
@@ -283,6 +296,7 @@ void PlayerDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& A
 			swapPlayerDataPop(playerManagerInstanceVar, attackController);
 		}
 	}
+	TeamRevives::DrawPlayer(std::get<0>(Args));
 }
 
 void resetAllData()
@@ -298,7 +312,8 @@ void resetAllData()
 	curPlayerIDStack.clear();
 	isPlayerCreatedMap.clear();
 	playerManagerInstanceVar = nullptr;
-	hasClientFinishedInteracting = false;
+	ResetRemoteReward();
+	hasClientFinishedInteracting = true;
 	isAnyInteracting = false;
 	collidedStickerID = "";
 	curSteamLobbyMemberIndex = 0;
@@ -384,6 +399,15 @@ void clientLeaveGame(bool isHostDisconnected)
 
 void InputControllerObjectStep1Before(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	TeamRevives::Tick();
+	DuetSpecials::Tick();
+	TeamOverview::Tick();
+	TeamRunStats::Tick();
+	TeamLoot::Tick();
+	TeamSync::Tick();
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+	CoopTestBridge::Tick();
+#endif
 	if (isSteamInitialized)
 	{
 		SteamAPI_RunCallbacks();
@@ -399,15 +423,15 @@ void InputControllerObjectStep1Before(std::tuple<CInstance*, CInstance*, CCode*,
 		{
 			handleEliminateLevelUpClientChoiceMessage();
 			handleClientSpecialAttackMessage();
-			handleInteractFinishedMessage();
 			handleBoxTakeOptionMessage();
 			handleAnvilChooseOptionMessage();
 			handleClientGainMoneyMessage();
 			handleClientAnvilEnchantMessage();
 			handleStickerChooseOptionMessage();
 			handleChooseCollabMessage();
-			handleLevelUpClientChoiceMessage();
+			handleInteractFinishedMessage();
 			handleHoldLevelUpClientChoiceMessage();
+			handleLevelUpClientChoiceMessage();
 			for (auto& curClientIDMapping : clientIDToSteamIDMap)
 			{
 				uint32_t clientPlayerID = curClientIDMapping.first;
@@ -451,6 +475,7 @@ void InputControllerObjectStep1Before(std::tuple<CInstance*, CInstance*, CCode*,
 		}
 		else
 		{
+            FlushClientStampCompletion();
 			if (isClientLeavingGame)
 			{
 				clientLeaveGame(true);
@@ -596,30 +621,21 @@ void EnemyStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& A
 	{
 		CInstance* Self = std::get<0>(Args);
 		RValue followTarget = getInstanceVariable(Self, GML_followTarget);
-		if (followTarget.m_Kind == VALUE_REF)
-		{
-			double posX = getInstanceVariable(Self, GML_x).ToDouble();
-			double posY = getInstanceVariable(Self, GML_y).ToDouble();
-			// TODO: Probably should cache this since it won't change for the current frame
-			double originalPlayerPosX = getInstanceVariable(playerMap[0], GML_x).ToDouble();
-			double originalPlayerPosY = getInstanceVariable(playerMap[0], GML_y).ToDouble();
-			double minDis = (posX - originalPlayerPosX) * (posX - originalPlayerPosX) + (posY - originalPlayerPosY) * (posY - originalPlayerPosY);
-			uint32_t closestPlayerID = 0;
-			for (auto& curPlayer : playerMap)
-			{
-				uint32_t playerID = curPlayer.first;
-				RValue playerInstance = curPlayer.second;
-				double playerPosX = getInstanceVariable(playerInstance, GML_x).ToDouble();
-				double playerPosY = getInstanceVariable(playerInstance, GML_y).ToDouble();
-				double curDis = (posX - playerPosX) * (posX - playerPosX) + (posY - playerPosY) * (posY - playerPosY);
-				if (curDis < minDis)
-				{
-					minDis = curDis;
-					closestPlayerID = playerID;
-				}
-			}
-			setInstanceVariable(Self, GML_followTarget, playerMap[closestPlayerID]);
-		}
+        if (isHost && (followTarget.m_Kind == VALUE_REF || followTarget.m_Kind == VALUE_OBJECT))
+        {
+            const double x = getInstanceVariable(Self, GML_x).ToDouble();
+            const double y = getInstanceVariable(Self, GML_y).ToDouble();
+            double nearest = (std::numeric_limits<double>::max)();
+            const RValue* target = nullptr;
+            for (const auto& player : playerMap) {
+                if (TeamRevives::IsEnabled() && TeamRevives::IsUntargetable(player.first)) continue;
+                const double dx = getInstanceVariable(player.second, GML_x).ToDouble() - x;
+                const double dy = getInstanceVariable(player.second, GML_y).ToDouble() - y;
+                if (dx*dx + dy*dy < nearest) { nearest = dx*dx + dy*dy; target = &player.second; }
+            }
+            if (target) setInstanceVariable(Self, GML_followTarget, *target);
+            else callbackManagerInterfacePtr->CancelOriginalFunction();
+        }
 
 		if (isHost)
 		{
@@ -649,6 +665,7 @@ void PlayerManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 		if (!isHost)
 		{
 			handleLevelUpOptionsMessage(Self);
+			SupportItems::ReadGuestInput(Self);
 			// TODO: send correct player data, box data?, ...
 			// TODO: send over messages for coins, boxes, and stamps to the client side
 			g_ModuleInterface->CallBuiltin("variable_instance_set", { Self, "blackFlash", 0 });
@@ -656,14 +673,17 @@ void PlayerManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 		}
 		else
 		{
+            if (IsWaitingForParty()) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
+			ResolvePendingAnvilUse(Self);
 			if (getInstanceVariable(Self, GML_usedSticker).ToBoolean() && isClientUsingStamp)
 			{
 				RValue stickerID = getInstanceVariable(Self, GML_stickerID);
-				setInstanceVariable(stickerID, GML_stickerID, RValue(collidedStickerID));
+				if (g_ModuleInterface->CallBuiltin("instance_exists",{stickerID}).ToBoolean())
+                    setInstanceVariable(stickerID,GML_stickerID,RValue(collidedStickerID));
 				hasUsedSticker = true;
 				isClientUsingStamp = false;
 			}
-			if (!levelUpPausedList.empty())
+			if (!levelUpPausedList.empty() && !getInstanceVariable(Self, GML_paused).ToBoolean())
 			{
 				RValue playerManager = g_ModuleInterface->CallBuiltin("instance_find", { objPlayerManagerIndex, 0 });
 				RValue playerCharacter = getInstanceVariable(playerManager, GML_playerCharacter);
@@ -671,14 +691,18 @@ void PlayerManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 				{
 					RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 					// Do the actual level ups now that the game isn't paused
-					for (auto& levelUpData : levelUpPausedList)
+                    // Native commands can reenter menu hooks. Move the batch
+                    // out before invoking them so a new choice cannot invalidate it.
+                    std::vector<levelUpPausedData> applying;
+                    applying.swap(levelUpPausedList);
+					for (auto& levelUpData : applying)
 					{
 						uint32_t playerID = levelUpData.playerID;
+                        if (playerMap.find(playerID)==playerMap.end()) continue;
 						swapPlayerDataPush(Self, attackController, playerID);
 						processLevelUp(levelUpData, Self);
 						swapPlayerDataPop(Self, attackController);
 					}
-					levelUpPausedList.clear();
 				}
 			}
 		}
@@ -692,6 +716,7 @@ void PlayerManagerStepAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RVal
 		CInstance* Self = std::get<0>(Args);
 		if (!getInstanceVariable(Self, GML_paused).ToBoolean())
 		{
+			SupportItems::TickHost();
 			if (hasUsedSticker)
 			{
 				RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
@@ -770,6 +795,7 @@ void CrateSpawnerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVal
 
 void CamStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	if (TeamRevives::UpdateCamera(std::get<0>(Args))) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 	if (hasConnected && !isHost)
 	{
 		CInstance* Self = std::get<0>(Args);
@@ -792,12 +818,29 @@ void BaseMobCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>
 {
 }
 
+void AttackDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& args)
+{
+	if (!hasConnected || isHost) return;
+	auto* attack = std::get<0>(args);
+	for (const auto flag : {GML_customDrawScriptBelow, GML_customDrawScriptAbove, GML_transparent, GML_isEnemy}) {
+		const auto value = getInstanceVariable(attack, flag);
+		if (value.m_Kind == VALUE_UNDEFINED || value.m_Kind == VALUE_UNSET)
+			setInstanceVariable(attack, flag, flag == GML_isEnemy);
+	}
+}
+
 void AttackCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
 	if (hasConnected)
 	{
 		if (!isHost)
 		{
+			auto* attack = std::get<0>(Args);
+			setInstanceVariable(attack, GML_customDrawScriptBelow, false);
+			setInstanceVariable(attack, GML_customDrawScriptAbove, false);
+			setInstanceVariable(attack, GML_transparent, false);
+			setInstanceVariable(attack, GML_isEnemy, true);
+			setInstanceVariable(attack, GML_spriteColor, 0xFFFFFF);
 			callbackManagerInterfacePtr->CancelOriginalFunction();
 		}
 		else
@@ -826,6 +869,7 @@ void AttackCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>&
 	{
 		RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 		swapPlayerDataPop(playerManagerInstanceVar, attackController);
+        DuetSpecials::ObserveAttackCreated(std::get<0>(Args));
 	}
 }
 
@@ -854,6 +898,8 @@ void AttackStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& 
 			auto mapAttack = attackToIDMap.find(Self);
 			if (mapAttack == attackToIDMap.end())
 			{
+				DuetSpecials::ObserveAttackReady(Self);
+                if (availableAttackIDs.empty()) return;
 				int attackID = availableAttackIDs.front();
 				float xPos = static_cast<float>(getInstanceVariable(Self, GML_x).ToDouble());
 				float yPos = static_cast<float>(getInstanceVariable(Self, GML_y).ToDouble());
@@ -997,6 +1043,7 @@ void AttackDestroyBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*
 		if (isHost)
 		{
 			CInstance* Self = std::get<0>(Args);
+			DuetSpecials::ForgetAttack(Self);
 			auto attackFind = attackToIDMap.find(Self);
 			if (attackFind != attackToIDMap.end())
 			{
@@ -1034,6 +1081,7 @@ void PlayerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& 
 			uint32_t playerID = getPlayerID(getInstanceVariable(Self, GML_id).ToInstance());
 			RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
 			swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
+			if (TeamRevives::IsDowned(playerID) && !TeamRevives::IsResolvingDefeat()) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 			// TODO: Can probably make this update every time the timer goes down a second or if it gains a new stack instead
 			// TODO: Seems like if it sends the message too early, the player instance might not have been created yet. Could potentially queue up the message until it does exist
 			if (timeNum >= 180 && timeNum % 10 == 0)
@@ -1084,6 +1132,7 @@ void PlayerStepAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& A
 
 void PlayerManagerDraw64Before(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+    if (IsWaitingForParty()) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 	if (hasConnected)
 	{
 		if (!isHost)
@@ -1120,6 +1169,43 @@ int selectedEmoteNum = -1;
 
 void PlayerManagerDraw64After(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+    if (IsWaitingForParty()) {
+        if (TeamRunStats::HasFinalReport()) {
+            TeamRunStats::Draw();
+            return;
+        }
+        CInstance* self=std::get<0>(Args);
+        const auto w=g_ModuleInterface->CallBuiltin("display_get_gui_width",{}).ToDouble();
+        const auto h=g_ModuleInterface->CallBuiltin("display_get_gui_height",{}).ToDouble();
+        const auto alpha=g_ModuleInterface->CallBuiltin("draw_get_alpha",{});
+        const auto color=g_ModuleInterface->CallBuiltin("draw_get_color",{});
+        const auto horizontal=g_ModuleInterface->CallBuiltin("draw_get_halign",{});
+        const auto vertical=g_ModuleInterface->CallBuiltin("draw_get_valign",{});
+        const auto font=g_ModuleInterface->CallBuiltin("draw_get_font",{});
+        if (isHost) {
+            const auto image=getInstanceVariable(self,GML_paused_screen_sprite);
+            if (image.ToInt32()>=0 && g_ModuleInterface->CallBuiltin("sprite_exists",{image}).ToBoolean()) {
+                g_ModuleInterface->CallBuiltin("draw_set_alpha",{1.0});
+                g_ModuleInterface->CallBuiltin("draw_set_color",{0xFFFFFF});
+                g_ModuleInterface->CallBuiltin("draw_sprite_stretched",{image,0,0,0,w,h});
+            }
+        }
+        g_ModuleInterface->CallBuiltin("draw_set_alpha",{0.36});
+        g_ModuleInterface->CallBuiltin("draw_set_color",{0x666666});
+        g_ModuleInterface->CallBuiltin("draw_rectangle",{0,0,w,h,false});
+        g_ModuleInterface->CallBuiltin("draw_set_alpha",{1.0});
+        g_ModuleInterface->CallBuiltin("draw_set_color",{0xFFFFFF});
+        g_ModuleInterface->CallBuiltin("draw_set_halign",{1});
+        g_ModuleInterface->CallBuiltin("draw_set_valign",{1});
+        g_ModuleInterface->CallBuiltin("draw_set_font",{-1});
+        g_ModuleInterface->CallBuiltin("draw_text",{w*0.5,h*0.5,"Waiting for teammate..."});
+        g_ModuleInterface->CallBuiltin("draw_set_alpha",{alpha});
+        g_ModuleInterface->CallBuiltin("draw_set_color",{color});
+        g_ModuleInterface->CallBuiltin("draw_set_halign",{horizontal});
+        g_ModuleInterface->CallBuiltin("draw_set_valign",{vertical});
+        g_ModuleInterface->CallBuiltin("draw_set_font",{font});
+        return;
+    }
 	if (hasConnected)
 	{
 		RValue paused = getInstanceVariable(std::get<0>(Args), GML_paused);
@@ -1265,6 +1351,11 @@ void PlayerManagerDraw64After(std::tuple<CInstance*, CInstance*, CCode*, int, RV
 			}
 		}
 	}
+	if (!isEmoteMenuOpen) TeamOverview::Draw(std::get<0>(Args));
+	TeamRunStats::Draw();
+	TeamRevives::Draw();
+	DuetSpecials::Draw();
+	TeamLoot::Draw();
 }
 
 void EXPCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
@@ -1292,10 +1383,11 @@ void AllPickupableStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 			float yPos = static_cast<float>(getInstanceVariable(Self, GML_y).ToDouble());
 
 			double minDis = 1e20;
-			uint32_t pos = 0;
+			uint32_t pos = UINT32_MAX;
 			for (auto& curPlayer : playerMap)
 			{
 				uint32_t playerID = curPlayer.first;
+				if (!TeamRevives::CanPickup(playerID) || !g_ModuleInterface->CallBuiltin("instance_exists", {curPlayer.second}).ToBoolean()) continue;
 				RValue playerInstance = curPlayer.second;
 				double playerXPos = getInstanceVariable(playerInstance, GML_x).ToDouble();
 				double playerYPos = getInstanceVariable(playerInstance, GML_y).ToDouble();
@@ -1306,7 +1398,8 @@ void AllPickupableStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 					pos = playerID;
 				}
 			}
-			setInstanceVariable(Self, GML_followPlayerID, playerMap[pos]);
+			if (pos != UINT32_MAX) setInstanceVariable(Self, GML_followPlayerID, playerMap.find(pos)->second);
+			else { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 
 			// TODO: Use UDP in order to send these messages
 			auto mapEXP = pickupableToIDMap.find(Self);
@@ -1359,6 +1452,7 @@ void AllPickupableStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 
 void AllPickupableCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	if (hasConnected && isHost && !TeamRevives::CanPickup(getPlayerID(std::get<1>(Args)))) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 	if (hasConnected)
 	{
 		if (isHost)
@@ -1537,37 +1631,63 @@ void AttackControllerCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 	}
 }
 
+namespace {
+std::optional<double> cautionNumber(const RValue& value)
+{
+	if (value.m_Kind != VALUE_REAL && value.m_Kind != VALUE_INT32 && value.m_Kind != VALUE_INT64)
+		return std::nullopt;
+	const double number = value.ToDouble();
+	return std::isfinite(number) ? std::optional<double>(number) : std::nullopt;
+}
+
+void replicateCaution(CInstance* self, uint8_t cautionType)
+{
+	if (!hasConnected || !isHost || !self)
+		return;
+
+	const auto lifetime = cautionNumber(getInstanceVariable(self, GML_lifetime));
+	if (!lifetime || *lifetime >= 1)
+		return;
+
+	// Some effects enter this event without a direction. Leave their native step intact.
+	const auto direction = cautionNumber(getInstanceVariable(self, GML_dir));
+	if (!direction)
+		return;
+
+	const double roundedDirection = std::round(*direction);
+	if (roundedDirection < (std::numeric_limits<short>::min)() ||
+		roundedDirection > (std::numeric_limits<short>::max)())
+		return;
+
+	const auto x = cautionNumber(getInstanceVariable(self, GML_x));
+	const auto y = cautionNumber(getInstanceVariable(self, GML_y));
+	constexpr float maxCoordinate = (std::numeric_limits<float>::max)();
+	if (!x || !y || std::abs(*x) > maxCoordinate || std::abs(*y) > maxCoordinate)
+		return;
+
+	sendAllCautionCreateMessage(cautionData(static_cast<float>(*x), static_cast<float>(*y),
+		static_cast<short>(roundedDirection), cautionType));
+}
+}
+
 void CautionStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
-	if (hasConnected && isHost)
-	{
-		CInstance* Self = std::get<0>(Args);
-		RValue lifetime = getInstanceVariable(Self, GML_lifetime);
-		if (lifetime.ToDouble() < 1)
-		{
-			short dir = static_cast<short>(lround(getInstanceVariable(Self, GML_dir).ToDouble()));
-			float xPos = static_cast<float>(getInstanceVariable(Self, GML_x).ToDouble());
-			float yPos = static_cast<float>(getInstanceVariable(Self, GML_y).ToDouble());
-			sendAllCautionCreateMessage(cautionData(xPos, yPos, dir, 0));
-		}
-	}
+	replicateCaution(std::get<0>(Args), 0);
 }
 
 void CautionAttackStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
-	if (hasConnected && isHost)
-	{
-		CInstance* Self = std::get<0>(Args);
-		RValue lifetime = getInstanceVariable(Self, GML_lifetime);
-		if (lifetime.ToDouble() < 1)
-		{
-			short dir = static_cast<short>(lround(getInstanceVariable(Self, GML_dir).ToDouble()));
-			float xPos = static_cast<float>(getInstanceVariable(Self, GML_x).ToDouble());
-			float yPos = static_cast<float>(getInstanceVariable(Self, GML_y).ToDouble());
-			sendAllCautionCreateMessage(cautionData(xPos, yPos, dir, 1));
-		}
-	}
+	replicateCaution(std::get<0>(Args), 1);
 }
+
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+bool TestCautionDirectionGuard()
+{
+	RValue undefined;
+	undefined.m_Kind = VALUE_UNDEFINED;
+	return !cautionNumber(undefined) && cautionNumber(RValue(90.0)) == 90.0;
+}
+#endif
 
 void PreCreateStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
@@ -1927,69 +2047,40 @@ void HoloBoxCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 			CInstance* Self = std::get<0>(Args);
 			isAnyInteracting = true;
 			CInstance* Other = std::get<1>(Args);
-			uint32_t playerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
-			if (playerID != 100000 && playerID != 0)
-			{
-				hasClientFinishedInteracting = false;
-				RValue attackController = g_ModuleInterface->CallBuiltin("instance_find", { objAttackControllerIndex, 0 });
-				RValue playerSnapshot = getInstanceVariable(playerManagerInstanceVar, GML_playerSnapshot);
-				swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
-
-				RValue returnVal;
-				origGetBoxScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
-				setInstanceVariable(playerManagerInstanceVar, GML_gotBox, RValue(false));
-
-				char boxItemAmount = static_cast<char>(lround(getInstanceVariable(playerManagerInstanceVar, GML_boxItemAmount).ToDouble()));
-				char isSuperBox = static_cast<char>(lround(getInstanceVariable(playerManagerInstanceVar, GML_superBox).ToDouble()));
-				RValue randomWeapon = getInstanceVariable(playerManagerInstanceVar, GML_randomWeapon);
-				callbackManagerInterfacePtr->LogToFile(MODNAME, "boxItemAmount: %d", boxItemAmount);
-
-				for (int i = 0; i < boxItemAmount; i++)
-				{
-					RValue optionIcon = getInstanceVariable(randomWeapon[i], GML_optionIcon);
-					RValue optionType = getInstanceVariable(randomWeapon[i], GML_optionType);
-					RValue optionName = getInstanceVariable(randomWeapon[i], GML_optionName);
-					RValue optionID = getInstanceVariable(randomWeapon[i], GML_optionID);
-					RValue optionDescription = getInstanceVariable(randomWeapon[i], GML_optionDescription);
-					std::vector<std::string> optionDescriptionList;
-					if (optionDescription.m_Kind == VALUE_STRING)
-					{
-						optionDescriptionList.push_back(optionDescription.ToString());
-					}
-					else if (optionDescription.m_Kind == VALUE_ARRAY)
-					{
-						int optionDescriptionLength = static_cast<int>(lround(g_ModuleInterface->CallBuiltin("array_length", { optionDescription }).ToDouble()));
-						for (int j = 0; j < optionDescriptionLength; j++)
-						{
-							optionDescriptionList.push_back(optionDescription[j].ToString());
-						}
-					}
-					else
-					{
-						DbgPrintEx(LOG_SEVERITY_ERROR, "UNEXPECTED TYPE WHEN SENDING OVER OPTION DESCRIPTION");
-					}
-					uint16_t optionIcon_Super = 0;
-					if (isSuperBox)
-					{
-						optionIcon_Super = static_cast<uint16_t>(lround(getInstanceVariable(randomWeapon[i], GML_optionIcon_Super).ToDouble()));
-						optionIcon = getInstanceVariable(randomWeapon[i], GML_optionIcon_Normal);
-					}
-					randomWeaponArr[i] = levelUpOption(optionType.ToString(), optionName.ToString(), optionID.ToString(), optionDescriptionList, static_cast<uint16_t>(optionIcon.ToDouble()), optionIcon_Super, 0);
-				}
-
-				short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-				sendAllBoxPlayerInteractedMessage(playerID, randomWeaponArr, interactableMapIndexVal, boxItemAmount, isSuperBox);
-				swapPlayerDataPop(playerManagerInstanceVar, attackController);
-				// Seems like the playersnapshot needs to be swapped because pausing does a player snapshot and swapping players will cause it to snapshot the client player
-				setInstanceVariable(playerManagerInstanceVar, GML_playerSnapshot, playerSnapshot);
-				g_ModuleInterface->CallBuiltin("instance_destroy", { Self });
-				callbackManagerInterfacePtr->CancelOriginalFunction();
-			}
-			else
-			{
-				short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-				sendAllInteractableDeleteMessage(interactableMapIndexVal, 0);
-			}
+			const uint32_t opener = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+            const auto loot = TeamLoot::Claim(TeamLoot::Kind::Box, Self, opener);
+            if (!loot) {
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            const uint32_t playerID = loot->recipient;
+            const auto networkId = getInstanceVariable(Self, GML_interactableMapIndex);
+            if (networkId.m_Kind != VALUE_REAL && networkId.m_Kind != VALUE_INT32) {
+                TeamLoot::CancelBeforeReward(loot->id);
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            const short id = static_cast<short>(networkId.ToInt32());
+            const auto attackController = g_ModuleInterface->CallBuiltin("instance_find", {objAttackControllerIndex, 0});
+            const auto playerSnapshot = getInstanceVariable(playerManagerInstanceVar, GML_playerSnapshot);
+            if (playerID != 0) swapPlayerDataPush(playerManagerInstanceVar, attackController, playerID);
+            RValue result;
+            origGetBoxScript(playerManagerInstanceVar, nullptr, result, 0, nullptr);
+            const bool captured = CaptureOpenBox(id, playerID);
+            const auto amount = getInstanceVariable(playerManagerInstanceVar, GML_boxItemAmount);
+            TeamLoot::BeginReward(loot->id, captured ? static_cast<unsigned>(amount.ToInt32()) : 1);
+            if (playerID != 0) {
+                setInstanceVariable(playerManagerInstanceVar, GML_gotBox, false);
+                swapPlayerDataPop(playerManagerInstanceVar, attackController);
+                setInstanceVariable(playerManagerInstanceVar, GML_playerSnapshot, playerSnapshot);
+                hasClientFinishedInteracting = !captured;
+            }
+            sendAllInteractableDeleteMessage(id, 0);
+            g_ModuleInterface->CallBuiltin("instance_destroy", {Self});
+            if (playerID != 0 && !captured) unpauseHost();
+            callbackManagerInterfacePtr->CancelOriginalFunction();
 		}
 		else
 		{
@@ -2000,6 +2091,11 @@ void HoloBoxCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 
 void HoloAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	if (hasConnected && !isHost)
+	{
+		callbackManagerInterfacePtr->CancelOriginalFunction();
+		return;
+	}
 	if (hasConnected && isHost)
 	{
 		if (isAnyInteracting)
@@ -2022,7 +2118,17 @@ void HoloAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, i
 		{
 			isAnyInteracting = true;
 			CInstance* Other = std::get<1>(Args);
-			uint32_t playerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+			const uint32_t opener = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+            const auto loot = TeamLoot::Claim(TeamLoot::Kind::Anvil, Self, opener);
+            if (!loot) {
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            const uint32_t playerID = loot->recipient;
+            const short networkId = static_cast<short>(getInstanceVariable(Self, GML_interactableMapIndex).ToInt32());
+            RememberLootObject(networkId);
+            TeamLoot::BeginReward(loot->id, 1);
 			if (playerID != 100000 && playerID != 0)
 			{
 				hasClientFinishedInteracting = false;
@@ -2031,10 +2137,9 @@ void HoloAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, i
 				origPauseScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
 				sendAllHostHasPausedMessage();
 
-				short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-				sendAllInteractablePlayerInteractedMessage(playerID, interactableMapIndexVal, 1);
+				sendAllInteractablePlayerInteractedMessage(playerID, networkId, 1);
 				setInstanceVariable(Self, GML_canCollide, RValue(false));
-				setInstanceVariable(playerManagerInstanceVar, GML_anvilID, RValue(Self));
+				setInstanceVariable(playerManagerInstanceVar, GML_anvilID, getInstanceVariable(Self, GML_id));
 				RValue alarmTime = 60;
 				g_ModuleInterface->SetBuiltin("alarm", Self, 0, alarmTime);
 				callbackManagerInterfacePtr->CancelOriginalFunction();
@@ -2049,6 +2154,11 @@ void HoloAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, i
 
 void GoldenAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	if (hasConnected && !isHost)
+	{
+		callbackManagerInterfacePtr->CancelOriginalFunction();
+		return;
+	}
 	if (hasConnected && isHost)
 	{
 		if (isAnyInteracting)
@@ -2071,7 +2181,17 @@ void GoldenAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*,
 		{
 			isAnyInteracting = true;
 			CInstance* Other = std::get<1>(Args);
-			uint32_t playerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+			const uint32_t opener = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+            const auto loot = TeamLoot::Claim(TeamLoot::Kind::GoldenAnvil, Self, opener);
+            if (!loot) {
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            const uint32_t playerID = loot->recipient;
+            const short networkId = static_cast<short>(getInstanceVariable(Self, GML_interactableMapIndex).ToInt32());
+            RememberLootObject(networkId);
+            TeamLoot::BeginReward(loot->id, 1);
 			if (playerID != 100000 && playerID != 0)
 			{
 				hasClientFinishedInteracting = false;
@@ -2080,10 +2200,9 @@ void GoldenAnvilCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*,
 				origPauseScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
 				sendAllHostHasPausedMessage();
 
-				short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-				sendAllInteractablePlayerInteractedMessage(playerID, interactableMapIndexVal, 2);
+				sendAllInteractablePlayerInteractedMessage(playerID, networkId, 2);
 				setInstanceVariable(Self, GML_canCollide, RValue(false));
-				setInstanceVariable(playerManagerInstanceVar, GML_anvilID, RValue(Self));
+				setInstanceVariable(playerManagerInstanceVar, GML_anvilID, getInstanceVariable(Self, GML_id));
 				RValue alarmTime = 60;
 				g_ModuleInterface->SetBuiltin("alarm", Self, 0, alarmTime);
 				callbackManagerInterfacePtr->CancelOriginalFunction();
@@ -2106,8 +2225,35 @@ void GoldenHammerCleanUpBefore(std::tuple<CInstance*, CInstance*, CCode*, int, R
 	}
 }
 
+namespace {
+std::optional<short> stickerNetworkId(CInstance* stamp) {
+    const auto value=getInstanceVariable(stamp,GML_interactableMapIndex);
+    if (value.m_Kind!=VALUE_REAL && value.m_Kind!=VALUE_INT32 && value.m_Kind!=VALUE_INT64) return {};
+    const double number=value.ToDouble();
+    if (!std::isfinite(number) || number<0 || number>32767 || std::floor(number)!=number) return {};
+    return static_cast<short>(number);
+}
+std::optional<short> registerSticker(CInstance* stamp,bool refresh=false) {
+    auto id=stickerNetworkId(stamp);
+    if (id && !refresh) return id;
+    const auto sprite=getInstanceVariable(stamp,GML_sprite_index);
+    if (!g_ModuleInterface->CallBuiltin("sprite_exists",{sprite}).ToBoolean()) return {};
+    if (!id) {
+        if (availableInteractableIDs.empty()) return {};
+        id=static_cast<short>(availableInteractableIDs.front());availableInteractableIDs.pop();
+        setInstanceVariable(stamp,GML_interactableMapIndex,RValue(static_cast<double>(*id)));
+    }
+    sendAllInteractableCreateMessage(interactableData(
+        static_cast<float>(getInstanceVariable(stamp,GML_x).ToDouble()),
+        static_cast<float>(getInstanceVariable(stamp,GML_y).ToDouble()),
+        *id,static_cast<short>(sprite.ToInt32()),4));
+    return id;
+}
+}
+
 void StickerCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
+	if (hasConnected && isHost && !TeamRevives::CanPickup(getPlayerID(std::get<1>(Args)))) { callbackManagerInterfacePtr->CancelOriginalFunction(); return; }
 	if (hasConnected && isHost)
 	{
 		if (isAnyInteracting)
@@ -2131,9 +2277,25 @@ void StickerCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 		{
 			isAnyInteracting = true;
 			CInstance* Other = std::get<1>(Args);
-			uint32_t playerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
-			if (playerID != 100000 && playerID != 0)
-			{
+            const uint32_t playerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
+            const auto data = getInstanceVariable(Self, GML_stickerData);
+            const auto networkId = registerSticker(Self);
+            const auto stamp = data.m_Kind == VALUE_OBJECT ? getInstanceVariable(data, GML_id) : RValue();
+            if (!networkId || stamp.m_Kind != VALUE_STRING || stamp.ToString().empty()) {
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            const auto loot = TeamLoot::Claim(TeamLoot::Kind::Stamp, Self, playerID);
+            if (!loot) {
+                isAnyInteracting = false;
+                callbackManagerInterfacePtr->CancelOriginalFunction();
+                return;
+            }
+            RememberLootObject(*networkId, stamp.ToString());
+            TeamLoot::BeginReward(loot->id, 1);
+            if (playerID != 0)
+            {
 				isClientUsingStamp = true;
 				hasClientFinishedInteracting = false;
 				setInstanceVariable(playerManagerInstanceVar, GML_paused, RValue(true));
@@ -2141,15 +2303,10 @@ void StickerCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 				origPauseScript(playerManagerInstanceVar, nullptr, returnVal, 0, nullptr);
 				sendAllHostHasPausedMessage();
 
-				short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-				RValue stickerData = getInstanceVariable(Self, GML_stickerData);
-				RValue stickerID = getInstanceVariable(stickerData, GML_id);
-				collidedStickerID = stickerID.ToString();
-				g_ModuleInterface->CallBuiltin("variable_global_set", { "collectedSticker", stickerData });
-
-				setInstanceVariable(playerManagerInstanceVar, GML_stickerID, RValue(Self));
-
-				sendAllStickerPlayerInteractedMessage(playerID, stickerID.ToString(), interactableMapIndexVal);
+                collidedStickerID = stamp.ToString();
+                g_ModuleInterface->CallBuiltin("variable_global_set", {"collectedSticker", data});
+                setInstanceVariable(playerManagerInstanceVar, GML_stickerID, RValue(Self));
+                sendAllStickerPlayerInteractedMessage(playerID, collidedStickerID, *networkId);
 				setInstanceVariable(Self, GML_canCollide, RValue(false));
 				RValue alarmTime = 60;
 				g_ModuleInterface->SetBuiltin("alarm", Self, 0, alarmTime);
@@ -2170,8 +2327,7 @@ void StickerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>&
 		CInstance* Self = std::get<0>(Args);
 		if (getInstanceVariable(Self, GML_used).ToBoolean() || (getInstanceVariable(Self, GML_destroyIfNoneLeft).ToBoolean() && getInstanceVariable(Self, GML_stickerData).m_Kind != VALUE_OBJECT))
 		{
-			short interactableMapIndexVal = static_cast<short>(lround(getInstanceVariable(Self, GML_interactableMapIndex).ToDouble()));
-			sendAllInteractableDeleteMessage(interactableMapIndexVal, 4);
+            if (const auto id=stickerNetworkId(Self)) sendAllInteractableDeleteMessage(*id,4);
 		}
 	}
 }
@@ -2187,6 +2343,25 @@ int nextPageButtonNum = -1;
 bool coopMenuIsButtonMouseOver = false;
 bool steamLobbyMenuIsButtonMouseOver = false;
 bool steamLobbyOptionMenuIsButtonMouseOver = false;
+
+void TitleScreenDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>&)
+{
+	TeamRunStats::Draw();
+	if (!hasConnected) return;
+	std::shared_ptr<menuGridData> menu;
+	holoCureMenuInterfacePtr->GetCurrentMenuGrid(MODNAME, menu);
+	if (menu != selectingSupportMenuGrid.menuGridPtr) return;
+	const auto align = g_ModuleInterface->CallBuiltin("draw_get_halign", {});
+	const auto font = g_ModuleInterface->CallBuiltin("draw_get_font", {});
+	const auto color = g_ModuleInterface->CallBuiltin("draw_get_color", {});
+	g_ModuleInterface->CallBuiltin("draw_set_halign", {1});
+	g_ModuleInterface->CallBuiltin("draw_set_font", {-1});
+	g_ModuleInterface->CallBuiltin("draw_set_color", {0xFFFFFF});
+	g_ModuleInterface->CallBuiltin("draw_text", {320, 77, "Choose Support"});
+	g_ModuleInterface->CallBuiltin("draw_set_color", {color});
+	g_ModuleInterface->CallBuiltin("draw_set_font", {font});
+	g_ModuleInterface->CallBuiltin("draw_set_halign", {align});
+}
 
 void TitleScreenDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
@@ -2204,11 +2379,11 @@ void TitleScreenStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValu
 	}
 	std::shared_ptr<menuGridData> curMenuGridPtr;
 	holoCureMenuInterfacePtr->GetCurrentMenuGrid(MODNAME, curMenuGridPtr);
-	if (curMenuGridPtr == lanSessionMenuGrid.menuGridPtr || curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr)
+	if (curMenuGridPtr == lanSessionMenuGrid.menuGridPtr || curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr || curMenuGridPtr == selectingSupportMenuGrid.menuGridPtr)
 	{
 		CInstance* Self = std::get<0>(Args);
 		setInstanceVariable(Self, GML_idletime, RValue(0.0));
-		if (curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr)
+		if (curMenuGridPtr == lobbyMenuGrid.menuGridPtr || curMenuGridPtr == selectingCharacterMenuGrid.menuGridPtr || curMenuGridPtr == selectingMapMenuGrid.menuGridPtr || curMenuGridPtr == selectingSupportMenuGrid.menuGridPtr)
 		{
 			// TODO: replace this code with something better
 			if (isHost)
@@ -2729,27 +2904,10 @@ void PlayerManagerOther23After(std::tuple<CInstance*, CInstance*, CCode*, int, R
 
 void StickerAlarm1After(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
-	if (hasConnected && isHost)
-	{
-		CInstance* Self = std::get<0>(Args);
-		if (!getInstanceVariable(Self, GML_destroyIfNoneLeft).ToBoolean())
-		{
-			short spriteIndex = static_cast<short>(lround(getInstanceVariable(Self, GML_sprite_index).ToDouble()));
-			float xPos = static_cast<float>(getInstanceVariable(Self, GML_x).ToDouble());
-			float yPos = static_cast<float>(getInstanceVariable(Self, GML_y).ToDouble());
-			RValue interactableMapIndex = getInstanceVariable(Self, GML_interactableMapIndex);
-			if (interactableMapIndex.m_Kind == VALUE_UNSET || interactableMapIndex.m_Kind == VALUE_UNDEFINED)
-			{
-				short interactableID = availableInteractableIDs.front();
-				availableInteractableIDs.pop();
-				interactableMapIndex = RValue(static_cast<double>(interactableID));
-				setInstanceVariable(Self, GML_interactableMapIndex, interactableMapIndex);
-			}
-
-			short interactableMapIndexVal = static_cast<short>(lround(interactableMapIndex.ToDouble()));
-			sendAllInteractableCreateMessage(interactableData(xPos, yPos, interactableMapIndexVal, spriteIndex, 4));
-		}
-	}
+    if (hasConnected && isHost) {
+        CInstance* self=std::get<0>(Args);
+        if (!getInstanceVariable(self,GML_destroyIfNoneLeft).ToBoolean()) registerSticker(self,true);
+    }
 }
 
 void CocoWeaponStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)

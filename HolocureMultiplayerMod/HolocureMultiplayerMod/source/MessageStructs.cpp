@@ -3,31 +3,37 @@
 
 int receiveString(uint32_t playerID, std::string* outputString)
 {
+	if (outputString == nullptr)
+	{
+		WSASetLastError(WSAEINVAL);
+		return -1;
+	}
 	char messageLenArr[2];
 	short messageLen = -1;
 	int result = -1;
-	if ((result = receiveBytesFromPlayer(playerID, messageLenArr, sizeof(messageLenArr))) <= 0)
+	if ((result = receiveBytesFromPlayer(playerID, messageLenArr, sizeof(messageLenArr))) != static_cast<int>(sizeof(messageLenArr)))
 	{
-		return result;
+		return result <= 0 ? result : -1;
 	}
 	int startBufferPos = 0;
 	readByteBufferToShort(&messageLen, messageLenArr, startBufferPos);
-	if (messageLen == 0)
+	// The existing wire format is a signed, big-endian 16-bit length.
+	// Reject its negative half before allocating or indexing any buffer.
+	if (messageLen < 0)
 	{
-		*outputString = "";
-		return result;
+		WSASetLastError(WSAEMSGSIZE);
+		return -1;
 	}
-	char* inputMessage = new char[static_cast<int>(messageLen) + 1];
-	inputMessage[messageLen] = '\0';
-	if ((result = receiveBytesFromPlayer(playerID, inputMessage, messageLen)) <= 0)
+	// Receive into owned temporary storage. A failed/truncated read leaves the
+	// caller's string unchanged, and all paths release the receive buffer.
+	std::string received(static_cast<size_t>(messageLen), '\0');
+	if (messageLen != 0 &&
+		(result = receiveBytesFromPlayer(playerID, received.data(), messageLen)) != messageLen)
 	{
-		return result;
+		return result <= 0 ? result : -1;
 	}
-	startBufferPos = 0;
-	readByteBufferToString(outputString, inputMessage, messageLen, startBufferPos);
-	// TODO: Unsure if removing this causes a memory leak or not. It seems like deleting this here would cause a use after free error when trying to display the options
-//	delete[] inputMessage;
-	return result;
+	*outputString = std::move(received);
+	return static_cast<int>(sizeof(messageLenArr)) + messageLen;
 }
 
 int levelUpOption::receiveMessage(uint32_t playerID)
@@ -109,6 +115,9 @@ int levelUpOption::receiveMessage(uint32_t playerID)
 	{
 		return result;
 	}
+	const auto category = static_cast<unsigned char>(weaponAndItemType);
+	isModsListNew = (category & 0x80) != 0;
+	weaponAndItemType = static_cast<char>(category & 0x7f);
 	messageLen++;
 	return messageLen;
 }
@@ -414,6 +423,16 @@ int messageBoxPlayerInteracted::receiveMessage(uint32_t playerID)
 		return result;
 	}
 	messageLen++;
+	char rate[12];
+	if ((result = receiveBytesFromPlayer(playerID, rate, sizeof(rate))) != sizeof(rate))
+		return result <= 0 ? result : -1;
+	startBufferPos = 0;
+	readByteBufferToFloat(&coinRate, rate, startBufferPos);
+	uint32_t high = 0, low = 0;
+	readByteBufferToLong(&high, rate, startBufferPos);
+	readByteBufferToLong(&low, rate, startBufferPos);
+	revealedCoins = std::bit_cast<double>((static_cast<uint64_t>(high) << 32) | low);
+	messageLen += result;
 	return messageLen;
 }
 
@@ -623,6 +642,10 @@ int lobbyPlayerData::receiveMessage(uint32_t playerID)
 	{
 		return result;
 	}
+	messageLen++;
+
+	if ((result = receiveBytesFromPlayer(playerID, &support, sizeof(support))) <= 0)
+		return result;
 	messageLen++;
 
 	return messageLen;

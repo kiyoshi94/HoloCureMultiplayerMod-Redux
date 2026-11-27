@@ -142,7 +142,21 @@
       <AdditionalDependencies>%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(EnableCoopTestBridge)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>COOP_TEST_BRIDGE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="source\TestBridge.cpp" />
+    <ClCompile Include="source\TeamOverview.cpp" />
+    <ClCompile Include="source\TeamRunStats.cpp" />
+    <ClCompile Include="source\TeamSync.cpp" />
+    <ClCompile Include="source\TeamRevives.cpp" />
+    <ClCompile Include="source\DuetSpecials.cpp" />
+    <ClCompile Include="source\GameplayProbe.cpp" />
+    <ClCompile Include="source\TeamLoot.cpp" />
+    <ClCompile Include="source\SupportItems.cpp" />
     <ClCompile Include="include\YYToolkit\YYTK_Shared_Types.cpp" />
     <ClCompile Include="source\BuiltinFunctions.cpp" />
     <ClCompile Include="source\Button.cpp" />
@@ -212,6 +226,16 @@
     <ClInclude Include="include\YYToolkit\YYTK_Shared_Base.hpp" />
     <ClInclude Include="include\YYToolkit\YYTK_Shared_Interface.hpp" />
     <ClInclude Include="include\YYToolkit\YYTK_Shared_Types.hpp" />
+    <ClInclude Include="source\TestBridge.h" />
+    <ClInclude Include="source\TeamOverview.h" />
+    <ClInclude Include="source\TeamRunStats.h" />
+    <ClInclude Include="source\TeamSync.h" />
+    <ClInclude Include="source\TeamRevives.h" />
+    <ClInclude Include="source\TeamReviveModel.h" />
+    <ClInclude Include="source\DuetSpecials.h" />
+    <ClInclude Include="source\GameplayProbe.h" />
+    <ClInclude Include="source\TeamLoot.h" />
+    <ClInclude Include="source\TeamLootModel.h" />
     <ClInclude Include="source\BuiltinFunctions.h" />
     <ClInclude Include="source\Button.h" />
     <ClInclude Include="source\CodeEvents.h" />
