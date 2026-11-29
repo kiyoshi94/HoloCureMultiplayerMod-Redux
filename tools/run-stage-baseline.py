@@ -176,6 +176,7 @@ def main():
     parser.add_argument('--loot-handoff', action='store_true', help='Check in-menu box, anvil, golden anvil and stamp handoffs')
     parser.add_argument('--loot-handoff-reward', choices=('box', 'anvil', 'golden_anvil', 'stamp'))
     parser.add_argument('--loot-hotfix', action='store_true', help='Check startup, personal collab eligibility and idol-weapon box restrictions')
+    parser.add_argument('--guest-hotfix', choices=('night', 'pekora'), help='Check guest pickups and combat feedback on reported stages')
     args = parser.parse_args()
     if args.stage_clear_payout:
         args.run_finish_fixes = True
@@ -188,7 +189,7 @@ def main():
         args.hotfix = True
         args.revives_only = True
     args.loot_handoff = args.loot_handoff or bool(args.loot_handoff_reward)
-    if args.hotfix or args.defeat_only or args.loot_handoff or args.loot_hotfix:
+    if args.hotfix or args.defeat_only or args.loot_handoff or args.loot_hotfix or args.guest_hotfix:
         args.gameplay = True
         # The owner has installed/played the preview since the old manifest.
         # Keep the private runtime pinned; compare the original files against
@@ -233,12 +234,13 @@ def main():
                 support = 3 if seat is host else 2 if args.run_finish_fixes else 1
                 require(own[0].get('support') == support,
                         f'{seat.name}: character selection did not retain its support')
-            if args.reward_crash_probe or args.loot_hotfix:
-                verb = 'startup_repro_lobby' if args.loot_hotfix else 'reward_repro_lobby'
+            if args.reward_crash_probe or args.loot_hotfix or args.guest_hotfix:
+                verb = ('guest_' + args.guest_hotfix + '_lobby') if args.guest_hotfix else (
+                    'startup_repro_lobby' if args.loot_hotfix else 'reward_repro_lobby')
                 result[seat.name + '_repro_lobby'] = seat.send(verb)['result']
         host.send('open_stage')
         selected = select_default(host, 'stage', evidence)
-        if args.reward_crash_probe or args.loot_hotfix:
+        if args.reward_crash_probe or args.loot_hotfix or args.guest_hotfix:
             result['repro_stage'] = host.send(verb)['result']
             selected = host.sample()
         selection = selected.get('selection') or {}
@@ -257,6 +259,9 @@ def main():
         entered = bridge.poll(lambda: stage_pair(host.sample(), guest.sample(), ids, room), 45)
         result['entered'] = entered
         print('Both actual clients entered the selected stage with two distinct live player instances.', flush=True)
+        if args.guest_hotfix:
+            bridge.poll(lambda: host.sample() if (host.sample().get('stage_menu') or {}).get('canControl') else None, 8)
+            result['fixture_protection'] = host.send('guest_hotfix_protect')['result']
 
         def advancing():
             now = stage_pair(host.sample(), guest.sample(), ids, room)
@@ -342,7 +347,11 @@ def main():
             if not args.teammate_hud:
                 seat.send('hide_panels')
         print('Host and guest team panels show matching acquired builds.', flush=True)
-        if args.loot_hotfix:
+        if args.guest_hotfix:
+            result['guest_fixes'] = {}
+            verify_guest_fixes(host, guest, evidence, args.guest_hotfix, result['guest_fixes'])
+            end_stage(host, guest, result)
+        elif args.loot_hotfix:
             result['box_handoff'] = {}
             for opener, recipient in ((host, guest), (guest, host)):
                 verify_loot_handoff(host, guest, opener, recipient, 'box', result['box_handoff'].setdefault(opener.name, {}), evidence)
@@ -434,6 +443,97 @@ def main():
     print('Private evidence:', evidence, flush=True)
     require(result['result'] == 'PASS', 'Stage baseline did not pass; inspect private evidence')
     print('RESULT: PASS: two actual clients, ordinary stage entry, live players, advancing world, clean exit.', flush=True)
+
+
+def verify_guest_fixes(host, guest, evidence, mode, data):
+    guest_id = guest.sample()['clientID']
+    data['pickup_without_metadata'] = guest.send('guest_pickup_without_metadata')['result']
+    require(data['pickup_without_metadata']['createdTime'] is None and
+            data['pickup_without_metadata']['spritePlaybackSpeed'] is None,
+            'The pickup fixture unexpectedly had replica animation metadata')
+    frame = guest.sample()['frame']
+    bridge.poll(lambda: guest.sample() if guest.sample()['frame'] >= frame + 12 else None, 5)
+
+    def live_pickups():
+        state = guest.sample()
+        rows = state.get('pickup_view', {}).get('entries', [])
+        visible = [row for row in rows if row.get('isInView') in (True, 1) and
+                   row.get('visible') in (True, 1) and
+                   isinstance(row.get('image_alpha'), (int, float)) and row['image_alpha'] > 0 and
+                   isinstance(row.get('sprite_index'), (int, float)) and row['sprite_index'] >= 0]
+        return state if visible else None
+
+    data['visible_pickups_before_menu'] = bridge.poll(live_pickups, 20)
+    guest.send('screenshot')
+    shutil.copy2(guest.root / 'startup.png', evidence / 'guest-pickups-before-menu.png')
+    (guest.root / 'startup.png').unlink()
+    print('Guest has visible pickups before opening any reward menu.', flush=True)
+    def feedback_played():
+        state = guest.sample()
+        feedback = state.get('combat_feedback') or {}
+        return state if feedback.get('played_sounds', 0) > 0 and feedback.get('active_audio_observations', 0) > 0 and feedback.get('displayed_damage', 0) > 0 else None
+    data['combat_feedback'] = bridge.poll(feedback_played, 20)
+    print('Guest played replicated sounds and displayed native damage text from real combat.', flush=True)
+
+    def rocket_level():
+        rows = host.sample().get('team_overview', {}).get('rows', [])
+        return next((entry['level'] for row in rows if row['player_id'] == guest_id
+                     for entry in row.get('weapons', {}).get('entries', [])
+                     if entry['id'] == 'RocketLauncher'), 0)
+
+    data['starting_rocket_level'] = rocket_level()
+    data['levelups'] = []
+    picked_gambler = False
+    for cycle in range(16):
+        already_open = (host.sample().get('upgrade') or {}).get('leveled')
+        goal_done = rocket_level() >= 4 and picked_gambler if mode == 'pekora' else cycle >= 2
+        if goal_done and not already_open:
+            break
+        fixture = None if already_open else host.send('upgrade_repeat_fixture')
+        level_before = host.sample()['stage']['synchronized_globals']['values']['PLAYERLEVEL']
+        choices = {}
+        for seat in (guest, host):
+            def ready():
+                state = seat.sample()
+                menu = state.get('upgrade') or {}
+                return state if menu.get('leveled') and menu.get('canControl') and menu.get('controlsFree') else None
+            state = bridge.poll(ready, 15)
+            menu = state['upgrade']
+            if seat is guest and mode == 'pekora':
+                preferred = ('RocketLauncher',) if picked_gambler else ('Gambler', 'RocketLauncher')
+                target = next((index for name in preferred for index, option in enumerate(menu.get('options', []))
+                               if option.get('optionID') == name), None)
+                if target is not None:
+                    offset = target - int(menu['levelOptionSelect'])
+                    for _ in range(abs(offset)):
+                        guest.send('upgrade_down' if offset > 0 else 'upgrade_up')
+            choices[seat.name] = seat.send('upgrade_select')['result']
+            if seat is guest:
+                choice = choices[seat.name]['before']
+                picked_gambler = picked_gambler or choice['options'][int(choice['levelOptionSelect'])]['optionID'] == 'Gambler'
+        def resumed():
+            pair = {seat.name: seat.sample() for seat in (host, guest)}
+            unpaused = all(not (state.get('stage_menu') or {}).get('paused') and
+                           not (state.get('upgrade') or {}).get('leveled') and
+                           not state.get('waiting_for_party') for state in pair.values())
+            next_level = pair['host']['stage']['synchronized_globals']['values']['PLAYERLEVEL'] > level_before
+            next_menu = all((state.get('upgrade') or {}).get('leveled') and
+                            (state.get('upgrade') or {}).get('controlsFree') for state in pair.values())
+            return pair if unpaused or (next_level and next_menu) else None
+        bridge.poll(resumed, 15)
+        data['levelups'].append({'fixture': fixture, 'choices': choices, 'rocket_level': rocket_level()})
+        frame = host.sample()['frame']
+        bridge.poll(lambda: host.sample() if host.sample()['frame'] >= frame + 30 else None, 6)
+    require(not (host.sample().get('stage_menu') or {}).get('paused'), 'Native queued level-ups did not finish')
+    if mode == 'pekora':
+        require(rocket_level() >= 4, 'Pekora did not reach Rocket Launcher level 4 through native reward choices')
+        require(picked_gambler, 'The guest did not take Gambler through a native reward menu')
+        data['buff_pickup'] = guest.send('guest_buff_pickup_fixture')['result']
+        require(data['buff_pickup']['pickup_buff_calls_skipped'] > 0 and
+                data['buff_pickup']['display_replica_unchanged'],
+                'The native Gambler pickup callback did not exercise the guest buff guard')
+    data['visible_pickups_after_menus'] = bridge.poll(live_pickups, 15)
+    return data
 
 
 def end_stage(host, guest, result):

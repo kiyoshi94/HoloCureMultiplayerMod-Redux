@@ -2,6 +2,16 @@
 
 Changes since PippleCultist's multiplayer mod, newest first. The current download includes all three previews.
 
+## Preview 3, hotfix 1.4.13
+
+- Fixed a guest crash on loading Grassy Plains (Night). Some XP pickups start without the animation data that the mod expected.
+- Fixed guest XP drops staying invisible until a menu opened. New drops now get their visible state and animation as soon as they arrive. Updates skip pickups that have already disappeared, and gem merges only release network IDs that were assigned.
+- Fixed the guest buff callback error reported after taking Pekora's Rocket Launcher upgrade. Buff effects are applied by the host, and guests keep the timers and stacks they need for the HUD.
+- Added combat sound playback for guests using the game's sound helper and the guest's volume settings.
+- Added damage numbers for guests using the game's damage text.
+
+Everyone in the lobby needs this update. It adds a new network message for combat sounds and damage text.
+
 ## Preview 3, hotfix 1.4.12
 
 - Golden anvils used to share part of their weapon check across the party. Say you have maxed BL Book and your friend has maxed Psycho Axe. That pair could count toward a golden anvil even though neither of you could make the collab. Now a living player has to own the whole recipe. Drop odds are the same as before.

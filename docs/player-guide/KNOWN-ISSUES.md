@@ -2,11 +2,13 @@
 
 Use the same DLL on every PC. LAN still lets different versions try to join. If somebody disconnects mid-stage and the game stays paused waiting for them, you may need to make a new lobby.
 
-**Steam crashes.** The latest fixes cover the host's starter-weapon error and the guest's attack-drawing error. Both happened only occasionally. A clean Stage 4 start over LAN doesn't tell us how often they'll turn up on Steam. The older Ame and Haachama upgrade crash reports are still open.
+**Steam crashes.** Earlier fixes cover the host's starter-weapon error and the guest's attack-drawing error. Both happened only occasionally. A clean Stage 4 start over LAN doesn't tell us how often they'll turn up on Steam. The older Ame and Haachama upgrade crash reports are still open.
 
 **Late level-up choices.** If a pick was queued before a reroll, the host can discard it. A pick delayed on the network until a later menu with identical slots is trickier. The original message only contains the choice, so the host can't tell which menu it came from.
 
 **Duets and stats.** An instant special might land before the second player triggers theirs. Only supported hits during the overlap get the bonus. The F7 totals can also miss damage or healing from effects the mod doesn't track.
+
+**Guest combat feedback.** This update sends combat sounds and numeric damage text from the host. Some text labels such as MISS are outside the current damage message. Sound and damage events are capped during busy frames to keep their network traffic bounded.
 
 ## Things that still need a run
 

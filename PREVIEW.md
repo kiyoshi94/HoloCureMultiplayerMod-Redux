@@ -1,8 +1,18 @@
 # Preview 3 playtest notes
 
-**v1.4.12-team-preview.3** for Steam HoloCure 0.7.1746645739 on Windows x64. To install over PippleCultist's multiplayer mod, close the game, back up the multiplayer DLL and replace it in `mods/aurie` on each PC. Full setup is in the player guide.
+**v1.4.13-team-preview.3** for Steam HoloCure 0.7.1746645739 on Windows x64. To install over PippleCultist's multiplayer mod, close the game, back up the multiplayer DLL and replace it in `mods/aurie` on each PC. Full setup is in the player guide.
 
 The LAN tests below used two copies on one PC and separate save profiles. The test build has extra controls for setting up situations like a particular box roll. The player download has those controls turned off. The original saves and game files matched before and after testing.
+
+## Guest fixes in 1.4.13
+
+The Grassy Plains (Night) run entered Stage 1 Hard with two live players. The guest stepped a pickup without replica animation fields, saw XP gems on the ground before opening any menu, and still saw them after two rounds of level-up choices. Seven combat damage labels were created on the guest during the first observation. The guest also replayed 15 sound groups, with the audio engine reporting active clips. Both games quit cleanly.
+
+On Gelora Bung Yagoo, the guest used Pekora and took Rocket Launcher, Gambler, then two more Rocket Launcher upgrades through four native reward menus. Rocket Launcher reached level 4. With a display-only Gambler buff in place, the guest called the same OnPickUp(actor, HoloCoin, false) method used by Alarm 9. It reached the guest buff guard once, left the display data intact and returned safely. A separate direct ApplyBuff call also reached the guard. Both games quit normally.
+
+These are focused LAN checks. The original intermittent Steam sessions have not been replayed, and three- or four-player combat feedback still needs testing.
+
+The menu tests use temporary protection for the idle test characters. The source and player build have separate build records, and the player DLL has the test bridge disabled.
 
 ## Stage 4 with Reine and Ayame (1.4.12)
 

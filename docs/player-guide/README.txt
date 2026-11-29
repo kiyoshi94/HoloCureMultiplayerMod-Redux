@@ -1,5 +1,5 @@
 HoloCure Co-op Expansion
-v1.4.12-team-preview.3 | Steam, Windows x64 | HoloCure 0.7.1746645739
+v1.4.13-team-preview.3 | Steam, Windows x64 | HoloCure 0.7.1746645739
 
 Already have PippleCultist's mod installed?
 
@@ -17,6 +17,8 @@ Versions used for this preview:
   Plugins and emotes    https://github.com/PippleCultist/HoloCureMultiplayerMod/releases/tag/v1.4.1
   Aurie 2.0.2           https://github.com/AurieFramework/Aurie/releases/tag/v2.0.2
   YYToolkit 5.0.0c      https://github.com/AurieFramework/YYToolkit/releases/tag/v5.0.0c
+
+Everyone needs this version for the new combat sound and damage updates.
 
 Getting everyone into the lobby
 
