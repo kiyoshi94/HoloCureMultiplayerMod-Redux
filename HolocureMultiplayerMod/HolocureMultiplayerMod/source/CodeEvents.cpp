@@ -17,6 +17,7 @@
 #include "DuetSpecials.h"
 #include "TeamLoot.h"
 #include "SupportItems.h"
+#include "CombatFeedback.h"
 #include "steam/steam_api.h"
 #include <fstream>
 #include <iphlpapi.h>
@@ -24,6 +25,8 @@
 #include <thread>
 #include <numbers>
 #include <limits>
+
+namespace { std::optional<double> eventNumber(const RValue& value); }
 
 extern menuGrid lanSessionMenuGrid;
 extern menuGrid lobbyMenuGrid;
@@ -301,6 +304,7 @@ void PlayerDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& A
 
 void resetAllData()
 {
+    CombatFeedback::Reset();
 	instanceToIDMap.clear();
 	pickupableToIDMap.clear();
 	preCreateMap.clear();
@@ -405,6 +409,7 @@ void InputControllerObjectStep1Before(std::tuple<CInstance*, CInstance*, CCode*,
 	TeamRunStats::Tick();
 	TeamLoot::Tick();
 	TeamSync::Tick();
+	CombatFeedback::Tick();
 #if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
 	CoopTestBridge::Tick();
 #endif
@@ -1405,6 +1410,7 @@ void AllPickupableStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 			auto mapEXP = pickupableToIDMap.find(Self);
 			if (mapEXP == pickupableToIDMap.end())
 			{
+				if (availablePickupableIDs.empty()) return;
 				int expID = availablePickupableIDs.front();
 				pickupableToIDMap[Self] = expID;
 				// Probably should change this to uint16_t
@@ -1441,11 +1447,18 @@ void AllPickupableStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVa
 		else
 		{
 			CInstance* Self = std::get<0>(Args);
-			int createdTime = getInstanceVariable(Self, GML_createdTime).m_i32;
-			int numSubImages = static_cast<int>(lround(getInstanceVariable(Self, GML_image_number).ToDouble()));
-			double spritePlaybackSpeed = getInstanceVariable(Self, GML_spritePlaybackSpeed).ToDouble();
-			setInstanceVariable(Self, GML_image_index, RValue((static_cast<int>((timeNum - createdTime) * spritePlaybackSpeed / 60.0) % numSubImages)));
 			callbackManagerInterfacePtr->CancelOriginalFunction();
+			// Stage-placed EXP has no replica animation fields. Its step still
+			// runs through this callback while the host's drops arrive.
+			const auto createdTime = eventNumber(getInstanceVariable(Self, GML_createdTime));
+			const auto spritePlaybackSpeed = eventNumber(getInstanceVariable(Self, GML_spritePlaybackSpeed));
+			const auto numSubImages = eventNumber(getInstanceVariable(Self, GML_image_number));
+			if (!createdTime || !spritePlaybackSpeed || !numSubImages || *numSubImages < 1 || *spritePlaybackSpeed <= 0)
+				return;
+			const auto initialFrame = eventNumber(g_ModuleInterface->CallBuiltin("variable_instance_get", {Self, "coopPickupStartFrame"})).value_or(0);
+            const double elapsed = (std::max)(0.0, static_cast<double>(timeNum) - *createdTime);
+			const double frame = std::fmod(initialFrame + elapsed * *spritePlaybackSpeed / 60.0, *numSubImages);
+			setInstanceVariable(Self, GML_image_index, RValue(frame));
 		}
 	}
 }
@@ -1461,8 +1474,10 @@ void AllPickupableCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode
 			RValue initialSpawn = getInstanceVariable(Self, GML_initialSpawn);
 			if (!initialSpawn.ToBoolean())
 			{
-				uint16_t expID = pickupableToIDMap[Self];
-				pickupableToIDMap.erase(Self);
+				const auto registered = pickupableToIDMap.find(Self);
+				if (registered == pickupableToIDMap.end()) return;
+				uint16_t expID = registered->second;
+				pickupableToIDMap.erase(registered);
 				pickupableLastPosMap.erase(expID);
 
 				sendAllPickupableDeleteMessage(expID);
@@ -1490,8 +1505,10 @@ void AllPickupableCollisionSummonBefore(std::tuple<CInstance*, CInstance*, CCode
 				RValue getSummon = g_ModuleInterface->CallBuiltin("instance_find", { objSummonIndex, 0 });
 				if (getInstanceVariable(getSummon, GML_pickupExp).ToBoolean())
 				{
-					uint16_t pickupableID = pickupableToIDMap[Self];
-					pickupableToIDMap.erase(Self);
+					const auto registered = pickupableToIDMap.find(Self);
+					if (registered == pickupableToIDMap.end()) return;
+					uint16_t pickupableID = registered->second;
+					pickupableToIDMap.erase(registered);
 					pickupableLastPosMap.erase(pickupableID);
 
 					sendAllPickupableDeleteMessage(pickupableID);
@@ -1524,10 +1541,13 @@ void EXPCollisionEXPBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValu
 				// TODO: Not sure if this is exactly the same behavior as in the code
 				if (SelfID.m_Pointer > OtherID.m_Pointer)
 				{
-					uint16_t expID = pickupableToIDMap[Other];
-					pickupableToIDMap.erase(Other);
+						const auto registered = pickupableToIDMap.find(Other);
+						if (registered == pickupableToIDMap.end()) return;
+						uint16_t expID = registered->second;
+						pickupableToIDMap.erase(registered);
 					pickupableLastPosMap.erase(expID);
-					pickupableLastPosMap.erase(pickupableToIDMap[Self]);
+						const auto survivor = pickupableToIDMap.find(Self);
+						if (survivor != pickupableToIDMap.end()) pickupableLastPosMap.erase(survivor->second);
 
 					sendAllPickupableDeleteMessage(expID);
 
@@ -1632,7 +1652,7 @@ void AttackControllerCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 }
 
 namespace {
-std::optional<double> cautionNumber(const RValue& value)
+std::optional<double> eventNumber(const RValue& value)
 {
 	if (value.m_Kind != VALUE_REAL && value.m_Kind != VALUE_INT32 && value.m_Kind != VALUE_INT64)
 		return std::nullopt;
@@ -1645,12 +1665,12 @@ void replicateCaution(CInstance* self, uint8_t cautionType)
 	if (!hasConnected || !isHost || !self)
 		return;
 
-	const auto lifetime = cautionNumber(getInstanceVariable(self, GML_lifetime));
+	const auto lifetime = eventNumber(getInstanceVariable(self, GML_lifetime));
 	if (!lifetime || *lifetime >= 1)
 		return;
 
 	// Some effects enter this event without a direction. Leave their native step intact.
-	const auto direction = cautionNumber(getInstanceVariable(self, GML_dir));
+	const auto direction = eventNumber(getInstanceVariable(self, GML_dir));
 	if (!direction)
 		return;
 
@@ -1659,8 +1679,8 @@ void replicateCaution(CInstance* self, uint8_t cautionType)
 		roundedDirection > (std::numeric_limits<short>::max)())
 		return;
 
-	const auto x = cautionNumber(getInstanceVariable(self, GML_x));
-	const auto y = cautionNumber(getInstanceVariable(self, GML_y));
+	const auto x = eventNumber(getInstanceVariable(self, GML_x));
+	const auto y = eventNumber(getInstanceVariable(self, GML_y));
 	constexpr float maxCoordinate = (std::numeric_limits<float>::max)();
 	if (!x || !y || std::abs(*x) > maxCoordinate || std::abs(*y) > maxCoordinate)
 		return;
@@ -1685,7 +1705,7 @@ bool TestCautionDirectionGuard()
 {
 	RValue undefined;
 	undefined.m_Kind = VALUE_UNDEFINED;
-	return !cautionNumber(undefined) && cautionNumber(RValue(90.0)) == 90.0;
+	return !eventNumber(undefined) && eventNumber(RValue(90.0)) == 90.0;
 }
 #endif
 

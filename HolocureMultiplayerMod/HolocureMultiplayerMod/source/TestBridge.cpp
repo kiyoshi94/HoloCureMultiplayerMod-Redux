@@ -25,6 +25,7 @@
 #include "DuetSpecials.h"
 #include "TeamLoot.h"
 #include "SupportItems.h"
+#include "CombatFeedback.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -584,14 +585,18 @@ bool liveLobbySeat() {
 Json lobbyAction(const std::string& verb) {
     if (!liveLobbySeat()) return {{"status", "rejected"}, {"error", "not_live_lan_lobby"}};
     const auto own = lobbyPlayerDataMap.find(clientID);
-    if (verb == "reward_repro_lobby" || verb == "startup_repro_lobby") {
-        const char* character = verb == "startup_repro_lobby" ? (isHost ? "reine" : "ayame") : (isHost ? "sana" : "flare");
+    if (verb == "reward_repro_lobby" || verb == "startup_repro_lobby" ||
+        verb == "guest_night_lobby" || verb == "guest_pekora_lobby") {
+        const bool guestHotfix = verb == "guest_night_lobby" || verb == "guest_pekora_lobby";
+        const char* character = guestHotfix ? (isHost ? "ina" : "pekora") :
+            verb == "startup_repro_lobby" ? (isHost ? "reine" : "ayame") : (isHost ? "sana" : "flare");
         const auto characters = g_ModuleInterface->CallBuiltin("variable_global_get", {"characterData"});
         if (!g_ModuleInterface->CallBuiltin("ds_map_exists", {characters, character}).ToBoolean())
             return {{"status", "rejected"}, {"error", "repro_character_missing"}};
         own->second.charName = character;
         if (isHost) {
-            curSelectedMap = g_ModuleInterface->CallBuiltin("asset_get_index", {"rm_IDArena"}).ToInt32();
+            const char* stage = verb == "guest_night_lobby" ? "rm_GrassPlains_Night" : "rm_IDArena";
+            curSelectedMap = g_ModuleInterface->CallBuiltin("asset_get_index", {stage}).ToInt32();
             curSelectedGameMode = 0;
             hasSelectedMap = curSelectedMap >= 0;
             g_ModuleInterface->CallBuiltin("variable_global_set", {"playingStage", curSelectedMap});
@@ -875,10 +880,11 @@ Json upgradeAction(const std::string& verb) {
             const auto held = g_ModuleInterface->CallBuiltin("variable_global_get", {"holdingOption"});
             return {{"status", "accepted"}, {"before", before}, {"after", upgradeState()},
                 {"held_id", scalarProperty(held, "optionID")}, {"fixture_mutations", {{"holdTimes", 1}, {"holdMode", true}}}};
-        } else if (verb == "upgrade_down") {
-            if (!nativeUpgradeOption(before, index + 1))
+        } else if (verb == "upgrade_down" || verb == "upgrade_up") {
+            const int next = index + (verb == "upgrade_down" ? 1 : -1);
+            if (!nativeUpgradeOption(before, next))
                 return {{"status", "rejected"}, {"error", "next_native_upgrade_option_not_available"}};
-            name = "SelectDown";
+            name = verb == "upgrade_down" ? "SelectDown" : "SelectUp";
         } else if (verb == "upgrade_select") name = "Confirmed";
     }
     YYTK::RValue method;
@@ -936,6 +942,101 @@ bool fixtureNumber(const YYTK::RValue& owner, const char* name, double& output) 
         value.m_Kind != YYTK::VALUE_INT32 && value.m_Kind != YYTK::VALUE_INT64)) return false;
     output = value.ToDouble();
     return std::isfinite(output);
+}
+
+Json pickupViewState() {
+    const auto object = g_ModuleInterface->CallBuiltin("asset_get_index", {"obj_PickUpable"});
+    const int count = g_ModuleInterface->CallBuiltin("instance_number", {object}).ToInt32();
+    Json entries = Json::array();
+    for (int index = 0; index < (std::min)(count, 64); ++index) {
+        const auto pickup = g_ModuleInterface->CallBuiltin("instance_find", {object, index});
+        Json row = Json::object();
+        for (const auto* name : {"id", "x", "y", "sprite_index", "image_index", "visible",
+                "image_alpha", "depth", "isInView", "createdTime", "spritePlaybackSpeed"})
+            row[name] = scalarProperty(pickup, name);
+        for (const auto* name : {"id", "sprite_index"}) {
+            RValue value;
+            if (property(pickup, name, value) && value.m_Kind == VALUE_REF) row[name] = value.ToInt32();
+        }
+        entries.push_back(std::move(row));
+    }
+    return {{"count", count}, {"entries", entries}, {"registered_host_pickups", pickupableToIDMap.size()}};
+}
+
+Json guestPickupWithoutMetadataFixture() {
+    if (isHost || !genuineStageParty() || IsWaitingForParty())
+        return {{"status", "rejected"}, {"error", "requires_live_guest_stage"}};
+    const auto actor = playerMap.at(clientID);
+    RValue initial;
+    g_RunnerInterface.StructCreate(&initial);
+    g_ModuleInterface->CallBuiltin("variable_struct_set", {initial, "expVal", 1.0});
+    const auto object = g_ModuleInterface->CallBuiltin("asset_get_index", {"obj_EXP"});
+    auto pickup = g_ModuleInterface->CallBuiltin("instance_create_depth", {
+        getInstanceVariable(actor, GML_x).ToDouble() + 96.0,
+        getInstanceVariable(actor, GML_y), 0.0, object, initial});
+    // EXP with zero value can remove itself during its native Create event.
+    // The parent uses the same intercepted Step and leaves animation metadata unset.
+    if (!g_ModuleInterface->CallBuiltin("instance_exists", {pickup}).ToBoolean())
+        pickup = g_ModuleInterface->CallBuiltin("instance_create_depth", {
+            getInstanceVariable(actor, GML_x).ToDouble() + 96.0,
+            getInstanceVariable(actor, GML_y), 0.0, objPickupableIndex});
+    return {{"status", "accepted"}, {"id", scalarProperty(pickup, "id")},
+        {"createdTime", scalarProperty(pickup, "createdTime")},
+        {"spritePlaybackSpeed", scalarProperty(pickup, "spritePlaybackSpeed")}};
+}
+
+Json guestBuffPickupFixture() {
+    if (isHost || !genuineStageParty() || IsWaitingForParty())
+        return {{"status", "rejected"}, {"error", "requires_live_guest_stage"}};
+    const auto menu = stageMenuState();
+    if (menu.is_null() || activeFlag(menu, "paused"))
+        return {{"status", "rejected"}, {"error", "requires_unpaused_stage"}};
+    const auto actor = playerMap.at(clientID);
+    RValue buffs, pickup, apply;
+    if (!property(actor, "buffs", buffs) || !g_ModuleInterface->CallBuiltin("is_struct", {buffs}).ToBoolean() ||
+        !property(actor, "OnPickUp", pickup) || !g_ModuleInterface->CallBuiltin("is_method", {pickup}).ToBoolean())
+        return {{"status", "rejected"}, {"error", "guest_pickup_or_buff_state_missing"}};
+    const auto controller = g_ModuleInterface->CallBuiltin("instance_find", {objAttackControllerIndex, 0});
+    if (!property(controller, "ApplyBuff", apply) || !g_ModuleInterface->CallBuiltin("is_method", {apply}).ToBoolean())
+        return {{"status", "rejected"}, {"error", "native_apply_buff_missing"}};
+    RValue previous;
+    const bool hadPrevious = property(buffs, "Gambler", previous);
+    if (hadPrevious) g_ModuleInterface->CallBuiltin("variable_global_set", {"coopTestPreviousBuff", previous});
+    RValue displayBuff, displayConfig;
+    g_RunnerInterface.StructCreate(&displayBuff);
+    g_RunnerInterface.StructCreate(&displayConfig);
+    g_ModuleInterface->CallBuiltin("variable_struct_set", {displayConfig, "stacks", 1.0});
+    g_ModuleInterface->CallBuiltin("variable_struct_set", {displayBuff, "timer", 120.0});
+    g_ModuleInterface->CallBuiltin("variable_struct_set", {displayBuff, "config", displayConfig});
+    g_ModuleInterface->CallBuiltin("variable_struct_set", {buffs, "Gambler", displayBuff});
+    // Alarm 9 passes this exact tuple after receiving money. A real Gambler
+    // perk must already be present for its native OnPickUp callback to run.
+    const auto pickupArgs = g_ModuleInterface->CallBuiltin("array_create", {3});
+    g_ModuleInterface->CallBuiltin("array_set", {pickupArgs, 0, actor});
+    g_ModuleInterface->CallBuiltin("array_set", {pickupArgs, 1, "HoloCoin"});
+    g_ModuleInterface->CallBuiltin("array_set", {pickupArgs, 2, false});
+    const auto before = TestGuestBuffSkipCount();
+    g_ModuleInterface->CallBuiltin("method_call", {pickup, pickupArgs});
+    const auto afterPickup = TestGuestBuffSkipCount();
+    // Exercise the guard even when random level-up choices have not offered
+    // Gambler. Keep this separate from the native pickup observation.
+    const auto applyArgs = g_ModuleInterface->CallBuiltin("array_create", {4});
+    g_ModuleInterface->CallBuiltin("array_set", {applyArgs, 0, actor});
+    g_ModuleInterface->CallBuiltin("array_set", {applyArgs, 1, "Gambler"});
+    g_ModuleInterface->CallBuiltin("array_set", {applyArgs, 2, displayConfig});
+    g_ModuleInterface->CallBuiltin("array_set", {applyArgs, 3, 120.0});
+    g_ModuleInterface->CallBuiltin("method_call", {apply, applyArgs});
+    const auto afterDirect = TestGuestBuffSkipCount();
+    const bool unchanged = scalarProperty(displayBuff, "timer") == 120.0 &&
+        scalarProperty(displayConfig, "stacks") == 1.0 &&
+        !g_ModuleInterface->CallBuiltin("variable_struct_exists", {displayConfig, "Callback"}).ToBoolean();
+    if (hadPrevious) g_ModuleInterface->CallBuiltin("variable_struct_set", {buffs, "Gambler", previous});
+    else g_ModuleInterface->CallBuiltin("variable_struct_remove", {buffs, "Gambler"});
+    if (hadPrevious) g_ModuleInterface->CallBuiltin("variable_global_set", {"coopTestPreviousBuff", 0.0});
+    return {{"status", unchanged && afterDirect == afterPickup + 1 ? "accepted" : "rejected"},
+        {"pickup_method", "OnPickUp"}, {"pickup_arguments", {"local_actor", "HoloCoin", false}},
+        {"pickup_buff_calls_skipped", afterPickup - before}, {"direct_buff_calls_skipped", afterDirect - afterPickup},
+        {"display_replica_unchanged", unchanged}, {"fixture_buff_restored", true}};
 }
 
 Json fixtureFields(const YYTK::RValue& actor) {
@@ -1022,6 +1123,15 @@ Json gameplayFixture(const std::string& verb) {
             {"fixture_mutations", Json::array()}, {"acceptance_requires_host_meter_consumption", true}};
     }
     if (!isHost) return {{"status", "rejected"}, {"error", "host_only_test_fixture"}};
+    if (verb == "guest_hotfix_protect") {
+        for (const auto& player : playerMap) {
+            setInstanceVariable(player.second, GML_currentHP, getInstanceVariable(player.second, GML_HP));
+            g_ModuleInterface->CallBuiltin("variable_instance_set", {player.second, "invincible", true});
+            g_ModuleInterface->CallBuiltin("variable_instance_set", {player.second, "framesInvincible", 18000.0});
+            g_ModuleInterface->CallBuiltin("variable_instance_set", {player.second, "invincibilityTimer", 18000.0});
+        }
+        return {{"status", "accepted"}, {"fixture_protection_frames", 18000}};
+    }
     if (verb == "golden_anvil_split_fixture" || verb == "golden_anvil_guest_pair_fixture" || verb == "golden_anvil_eligibility") {
         const auto guest = std::find_if(playerMap.begin(), playerMap.end(), [](const auto& player) { return player.first != 0; });
         if (guest == playerMap.end()) return {{"status", "rejected"}, {"error", "missing_guest"}};
@@ -1378,6 +1488,8 @@ void publish() {
     state["revives"] = TeamRevives::Snapshot();
     state["duets"] = DuetSpecials::Snapshot();
     state["loot"] = TeamLoot::Snapshot();
+    state["combat_feedback"] = CombatFeedback::Snapshot();
+    if (hasConnected && !atTitle()) state["pickup_view"] = pickupViewState();
     state["selection"] = {{"has_selected_map", hasSelectedMap}, {"selected_map", curSelectedMap},
         {"game_mode", curSelectedGameMode}, {"stage_sprite", curSelectedStageSprite},
         {"start_button_visible", lobbyMenuLobbyStart && lobbyMenuLobbyStart->isVisible}, {"selected_map_name", nullptr}};
@@ -1511,6 +1623,14 @@ void Tick() {
                             result["run_coins"] = 137;
                         }
                     }
+                } else if (verb == "guest_pickup_without_metadata") {
+                    result = guestPickupWithoutMetadataFixture();
+                    result["sequence"] = lastSequence;
+                    result["verb"] = verb;
+                } else if (verb == "guest_buff_pickup_fixture") {
+                    result = guestBuffPickupFixture();
+                    result["sequence"] = lastSequence;
+                    result["verb"] = verb;
                 } else if (verb == "caution_without_direction_fixture") {
                     const bool accepted = isHost && genuineStageParty() && TestCautionDirectionGuard();
                     result = {{"sequence", lastSequence}, {"verb", verb}, {"status", accepted ? "accepted" : "rejected"}};
@@ -1538,7 +1658,8 @@ void Tick() {
                     }
                     result = {{"sequence", lastSequence}, {"verb", verb}, {"status", accepted ? "accepted" : "rejected"}};
                 } else if (verb == "open_character" || verb == "open_stage" || verb == "ready" || verb == "start_stage" ||
-                           verb == "reward_repro_lobby" || verb == "startup_repro_lobby") {
+                           verb == "reward_repro_lobby" || verb == "startup_repro_lobby" ||
+                           verb == "guest_night_lobby" || verb == "guest_pekora_lobby") {
                     result = lobbyAction(verb);
                     result["sequence"] = lastSequence;
                     result["verb"] = verb;
@@ -1574,7 +1695,7 @@ void Tick() {
                     result["sequence"] = lastSequence;
                     result["verb"] = verb;
                 } else if (verb == "upgrade_fixture" || verb == "upgrade_next_fixture" || verb == "upgrade_repeat_fixture" ||
-                           verb == "upgrade_select" || verb == "upgrade_down" ||
+                           verb == "upgrade_select" || verb == "upgrade_down" || verb == "upgrade_up" ||
                            verb == "upgrade_hold_fixture") {
                     result = upgradeAction(verb);
                     result["sequence"] = lastSequence;
@@ -1613,7 +1734,7 @@ void Tick() {
                     } else result={{"status","rejected"},{"error","reward_menu_not_ready"},{"menu",menu}};
                     result["sequence"]=lastSequence; result["verb"]=verb;
                 } else if (verb == "fatal_host_fixture" || verb == "fatal_guest_fixture" || verb == "loot_pass" || verb == "loot_pass_state" ||
-                           verb == "golden_anvil_split_fixture" || verb == "golden_anvil_guest_pair_fixture" || verb == "golden_anvil_eligibility" ||
+                           verb == "guest_hotfix_protect" || verb == "golden_anvil_split_fixture" || verb == "golden_anvil_guest_pair_fixture" || verb == "golden_anvil_eligibility" ||
                            verb == "box_host_fixture" || verb == "box_guest_fixture" ||
                            verb == "anvil_host_fixture" || verb == "anvil_guest_fixture" ||
                            verb == "golden_anvil_host_fixture" || verb == "golden_anvil_guest_fixture" ||

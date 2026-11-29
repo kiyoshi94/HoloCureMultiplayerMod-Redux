@@ -162,3 +162,6 @@ RValue& RemoveStickerBefore(CInstance* Self, CInstance* Other, RValue& ReturnVal
 
 bool IsWaitingForParty();
 void FlushClientStampCompletion();
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+uint64_t TestGuestBuffSkipCount();
+#endif

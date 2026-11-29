@@ -18,6 +18,7 @@
 #include "TeamRevives.h"
 #include "TeamRunStats.h"
 #include "DuetSpecials.h"
+#include "CombatFeedback.h"
 #include <iphlpapi.h>
 #include <iostream>
 #include <fstream>
@@ -475,6 +476,10 @@ void initHooks()
 		}
 	}
 
+    if (!CombatFeedback::Initialize()) {
+        LogPrint(LOG_SEVERITY_ERROR, "Failed to register co-op combat feedback");
+        return;
+    }
     if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME,
         "gml_Object_obj_InputManager_Step_0",WaitingInputManagerStepBefore,nullptr))) {
         LogPrint(LOG_SEVERITY_ERROR,"Failed to register waiting input lock");

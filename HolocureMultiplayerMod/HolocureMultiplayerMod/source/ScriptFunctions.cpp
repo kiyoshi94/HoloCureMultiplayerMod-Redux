@@ -1899,8 +1899,23 @@ RValue& ExecuteSpecialAttackAfter(CInstance*,CInstance*,RValue& value,int,RValue
     return value;
 }
 
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+namespace { uint64_t guestBuffSkipCount = 0; }
+uint64_t TestGuestBuffSkipCount() { return guestBuffSkipCount; }
+#endif
+
 RValue& ApplyBuffAttackControllerBefore(CInstance* Self, CInstance* Other, RValue& ReturnValue, int numArgs, RValue** Args)
 {
+	if (hasConnected && !isHost)
+	{
+		// Guest buff replicas contain HUD timers and stacks, without native callbacks.
+		// Pickup/upgrade callbacks must leave buff simulation to the host.
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+		++guestBuffSkipCount;
+#endif
+		callbackManagerInterfacePtr->CancelOriginalFunction();
+		return ReturnValue;
+	}
 	if (hasConnected && isHost)
 	{
 		RValue* creator = Args[0];

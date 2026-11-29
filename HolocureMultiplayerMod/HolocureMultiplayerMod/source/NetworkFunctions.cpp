@@ -1,5 +1,6 @@
 #include <WinSock2.h> // Before Windows.h transitively included by the mod headers.
 #include "NetworkFunctions.h"
+#include "CombatFeedback.h"
 #include "ModuleMain.h"
 #include "ScriptFunctions.h"
 #include "CodeEvents.h"
@@ -1839,14 +1840,28 @@ void handlePickupableCreateMessage()
 		createPickupableMessageQueueLock.release();
 
 		pickupableData curData = curPickupable.data;
+		if (curData.pickupableID < 0 || curData.pickupableID >= maxNumAvailablePickupableIDs ||
+			!std::isfinite(curData.xPos) || !std::isfinite(curData.yPos) ||
+			!g_ModuleInterface->CallBuiltin("sprite_exists", {curData.spriteIndex}).ToBoolean())
+			continue;
+		RValue& previous = pickupableArr[curData.pickupableID];
+		if (previous.m_Kind != VALUE_UNDEFINED && g_ModuleInterface->CallBuiltin("instance_exists", {previous}).ToBoolean())
+			g_ModuleInterface->CallBuiltin("instance_destroy", {previous});
 		RValue createdInstance = g_ModuleInterface->CallBuiltin("instance_create_depth", { curData.xPos, curData.yPos, -curData.yPos, objPickupableIndex });
 		setInstanceVariable(createdInstance, GML_sprite_index, RValue(curData.spriteIndex));
 		setInstanceVariable(createdInstance, GML_mask_index, RValue(sprEmptyMaskIndex));
 		setInstanceVariable(createdInstance, GML_image_speed, RValue(0));
+		setInstanceVariable(createdInstance, GML_image_index, RValue(static_cast<unsigned char>(curData.truncatedImageIndex)));
+		setInstanceVariable(createdInstance, GML_image_alpha, RValue(1.0));
+		g_ModuleInterface->CallBuiltin("variable_instance_set", {createdInstance, "visible", true});
+		g_ModuleInterface->CallBuiltin("variable_instance_set", {createdInstance, "isInView", true});
+		g_ModuleInterface->CallBuiltin("variable_instance_set", {createdInstance, "coopPickupStartFrame", static_cast<unsigned char>(curData.truncatedImageIndex)});
 		pickupableArr[curData.pickupableID] = createdInstance;
 		setInstanceVariable(createdInstance, GML_createdTime, RValue(static_cast<int>(timeNum)));
-		RValue spritePlaybackSpeed = g_ModuleInterface->CallBuiltin("sprite_get_speed", { curData.spriteIndex });
-		setInstanceVariable(createdInstance, GML_spritePlaybackSpeed, spritePlaybackSpeed);
+		double spritePlaybackSpeed = g_ModuleInterface->CallBuiltin("sprite_get_speed", { curData.spriteIndex }).ToDouble();
+		if (g_ModuleInterface->CallBuiltin("sprite_get_speed_type", {curData.spriteIndex}).ToInt32() == 1)
+			spritePlaybackSpeed *= 60.0;
+		setInstanceVariable(createdInstance, GML_spritePlaybackSpeed, RValue(spritePlaybackSpeed));
 	} while (true);
 }
 
@@ -1882,15 +1897,35 @@ void handlePickupableUpdateMessage()
 		updatePickupableMessageQueueLock.release();
 
 		pickupableData curData = curPickupable.data;
+		if (curData.pickupableID < 0 || curData.pickupableID >= maxNumAvailablePickupableIDs ||
+			!std::isfinite(curData.xPos) || !std::isfinite(curData.yPos))
+			continue;
 		if (pickupableArr[curData.pickupableID].m_Kind == VALUE_UNDEFINED)
 		{
 			continue;
 		}
 		RValue instance = pickupableArr[curData.pickupableID];
+		if (!g_ModuleInterface->CallBuiltin("instance_exists", {instance}).ToBoolean())
+		{
+			pickupableArr[curData.pickupableID] = RValue();
+			continue;
+		}
 		setInstanceVariable(instance, GML_x, RValue(curData.xPos));
 		setInstanceVariable(instance, GML_y, RValue(curData.yPos));
+		if (!g_ModuleInterface->CallBuiltin("sprite_exists", {curData.spriteIndex}).ToBoolean())
+			continue;
+		if (getInstanceVariable(instance, GML_sprite_index).ToInt32() != curData.spriteIndex)
+		{
+			double speed = g_ModuleInterface->CallBuiltin("sprite_get_speed", {curData.spriteIndex}).ToDouble();
+			if (g_ModuleInterface->CallBuiltin("sprite_get_speed_type", {curData.spriteIndex}).ToInt32() == 1)
+				speed *= 60.0;
+			setInstanceVariable(instance, GML_spritePlaybackSpeed, RValue(speed));
+		}
 		setInstanceVariable(instance, GML_sprite_index, RValue(curData.spriteIndex));
-		setInstanceVariable(instance, GML_image_index, RValue(curData.truncatedImageIndex));
+		setInstanceVariable(instance, GML_image_index, RValue(static_cast<unsigned char>(curData.truncatedImageIndex)));
+		setInstanceVariable(instance, GML_createdTime, RValue(static_cast<int>(timeNum)));
+		g_ModuleInterface->CallBuiltin("variable_instance_set", {instance, "coopPickupStartFrame", static_cast<unsigned char>(curData.truncatedImageIndex)});
+		g_ModuleInterface->CallBuiltin("variable_instance_set", {instance, "depth", -curData.yPos});
 	} while (true);
 }
 
@@ -1926,12 +1961,15 @@ void handlePickupableDeleteMessage()
 		deletePickupableMessageQueueLock.release();
 
 		int instanceID = curPickupable.pickupableID;
+		if (instanceID < 0 || instanceID >= maxNumAvailablePickupableIDs)
+			continue;
 		// TODO: Could probably cache the instance or deactivate it instead of destroying it
 		if (pickupableArr[instanceID].m_Kind == VALUE_UNDEFINED)
 		{
 			continue;
 		}
-		g_ModuleInterface->CallBuiltin("instance_destroy", { pickupableArr[instanceID] });
+		if (g_ModuleInterface->CallBuiltin("instance_exists", {pickupableArr[instanceID]}).ToBoolean())
+			g_ModuleInterface->CallBuiltin("instance_destroy", { pickupableArr[instanceID] });
 		pickupableArr[instanceID] = RValue();
 	} while (true);
 }
@@ -3882,6 +3920,10 @@ int receiveMessage(uint32_t playerID)
 		case MESSAGE_TEAM_ACTION:
 		{
 			return TeamSync::ReceiveAction(playerID);
+		}
+		case MESSAGE_COMBAT_FEEDBACK:
+		{
+			return CombatFeedback::Receive(playerID);
 		}
 	}
 	DbgPrintEx(LOG_SEVERITY_ERROR, "Unknown message type received %d", messageType[0]);
