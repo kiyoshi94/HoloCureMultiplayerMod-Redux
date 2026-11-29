@@ -64,19 +64,23 @@ def verify_duet(host, guest):
     return data
 
 
-def verify_guest_dash(host, guest):
+def verify_guest_dash(host, guest, sample_pair=None):
     guest_id = guest.sample()['clientID']
 
     def position(state):
         values = next(row['values'] for row in state['stage']['players'] if row['player_id'] == guest_id)
-        return values['x'], values['y']
+        point = values['x'], values['y']
+        return point if all(type(value) in (int, float) for value in point) else None
 
     before = position(host.sample())
     guest.send('support_use_fixture')
 
     def moved_on_both():
-        remote, local = host.sample(), guest.sample()
+        pair = sample_pair() if sample_pair else {'host': host.sample(), 'guest': guest.sample()}
+        remote, local = pair['host'], pair['guest']
         host_position, guest_position = position(remote), position(local)
+        if host_position is None or guest_position is None:
+            return None
         cooldown = next((row['remaining'] for row in remote['support']['party']
                          if row['player_id'] == guest_id), 0)
         if cooldown <= 0 or math.dist(before, host_position) < 30 or math.dist(host_position, guest_position) > 5:
@@ -177,6 +181,8 @@ def main():
     parser.add_argument('--loot-handoff-reward', choices=('box', 'anvil', 'golden_anvil', 'stamp'))
     parser.add_argument('--loot-hotfix', action='store_true', help='Check startup, personal collab eligibility and idol-weapon box restrictions')
     parser.add_argument('--guest-hotfix', choices=('night', 'pekora'), help='Check guest pickups and combat feedback on reported stages')
+    parser.add_argument('--movement-hotfix', action='store_true', help='Check guest prediction with simulated 160 ms RTT and jitter')
+    parser.add_argument('--ollie-merch-hotfix', action='store_true', help='Check two Ollies collecting merch with different skill levels')
     args = parser.parse_args()
     if args.stage_clear_payout:
         args.run_finish_fixes = True
@@ -189,7 +195,7 @@ def main():
         args.hotfix = True
         args.revives_only = True
     args.loot_handoff = args.loot_handoff or bool(args.loot_handoff_reward)
-    if args.hotfix or args.defeat_only or args.loot_handoff or args.loot_hotfix or args.guest_hotfix:
+    if args.hotfix or args.defeat_only or args.loot_handoff or args.loot_hotfix or args.guest_hotfix or args.movement_hotfix or args.ollie_merch_hotfix:
         args.gameplay = True
         # The owner has installed/played the preview since the old manifest.
         # Keep the private runtime pinned; compare the original files against
@@ -209,7 +215,9 @@ def main():
     evidence = lan.LOCAL / 'stage-runs' / uuid.uuid4().hex
     evidence.mkdir(parents=True)
     seats = [lan.Seat('host', evidence), lan.Seat('guest', evidence)]
-    result = {'scope': 'Real two-client stage entry and idle synchronization; no movement injection', 'result': 'FAIL'}
+    scope = 'Real two-client movement with 80 ms delay per direction and jitter on movement messages' if args.movement_hotfix else (
+        'Real two-client stage entry and idle synchronization; no movement injection')
+    result = {'scope': scope, 'result': 'FAIL'}
     try:
         for seat in seats:
             seat.launch()
@@ -220,24 +228,26 @@ def main():
         result['connected'] = connected
         ids = {0, connected['assigned_guest_id']}
         for seat in seats:
-            if args.reward_polish or args.run_finish_fixes:
+            if args.reward_polish or args.run_finish_fixes or args.movement_hotfix:
                 seat.send('support_unlock_fixture')
             seat.send('open_character')
             if args.gameplay and not args.reward_crash_probe:
                 for _ in range(2):
                     bridge.poll(lambda: seat.sample() if (seat.sample().get('selector') or {}).get('canControl') else None, 10)
                     seat.send('selector_right')
-            chosen = select_default(seat, 'character', evidence, guest_dash=args.run_finish_fixes)
+            chosen = select_default(seat, 'character', evidence, guest_dash=args.run_finish_fixes or args.movement_hotfix)
             own = [p for p in chosen['lan']['lobby_players'] if p['player_id'] == chosen['clientID']]
             require(len(own) == 1 and own[0]['character'], f'{seat.name}: actual character was not selected')
-            if args.reward_polish or args.run_finish_fixes:
-                support = 3 if seat is host else 2 if args.run_finish_fixes else 1
+            if args.reward_polish or args.run_finish_fixes or args.movement_hotfix:
+                support = 3 if seat is host else 2 if args.run_finish_fixes or args.movement_hotfix else 1
                 require(own[0].get('support') == support,
                         f'{seat.name}: character selection did not retain its support')
             if args.reward_crash_probe or args.loot_hotfix or args.guest_hotfix:
                 verb = ('guest_' + args.guest_hotfix + '_lobby') if args.guest_hotfix else (
                     'startup_repro_lobby' if args.loot_hotfix else 'reward_repro_lobby')
                 result[seat.name + '_repro_lobby'] = seat.send(verb)['result']
+            if args.ollie_merch_hotfix:
+                result[seat.name + '_ollie'] = seat.send('ollie_merch_lobby')['result']
         host.send('open_stage')
         selected = select_default(host, 'stage', evidence)
         if args.reward_crash_probe or args.loot_hotfix or args.guest_hotfix:
@@ -259,7 +269,7 @@ def main():
         entered = bridge.poll(lambda: stage_pair(host.sample(), guest.sample(), ids, room), 45)
         result['entered'] = entered
         print('Both actual clients entered the selected stage with two distinct live player instances.', flush=True)
-        if args.guest_hotfix:
+        if args.guest_hotfix or args.movement_hotfix or args.ollie_merch_hotfix:
             bridge.poll(lambda: host.sample() if (host.sample().get('stage_menu') or {}).get('canControl') else None, 8)
             result['fixture_protection'] = host.send('guest_hotfix_protect')['result']
 
@@ -347,7 +357,15 @@ def main():
             if not args.teammate_hud:
                 seat.send('hide_panels')
         print('Host and guest team panels show matching acquired builds.', flush=True)
-        if args.guest_hotfix:
+        if args.ollie_merch_hotfix:
+            result['merch'] = {}
+            verify_ollie_merch(host, guest, result['merch'])
+            end_stage(host, guest, result)
+        elif args.movement_hotfix:
+            result['movement'] = {}
+            verify_movement_prediction(host, guest, evidence, result['movement'])
+            end_stage(host, guest, result)
+        elif args.guest_hotfix:
             result['guest_fixes'] = {}
             verify_guest_fixes(host, guest, evidence, args.guest_hotfix, result['guest_fixes'])
             end_stage(host, guest, result)
@@ -443,6 +461,234 @@ def main():
     print('Private evidence:', evidence, flush=True)
     require(result['result'] == 'PASS', 'Stage baseline did not pass; inspect private evidence')
     print('RESULT: PASS: two actual clients, ordinary stage entry, live players, advancing world, clean exit.', flush=True)
+
+
+def verify_movement_prediction(host, guest, evidence, data):
+    guest_id = guest.sample()['clientID']
+
+    def prediction(state):
+        view = state.get('movement_prediction') or {}
+        for field in ('local_x', 'local_y', 'last_sent', 'last_ack'):
+            value = view.get(field)
+            require(type(value) in (int, float) and math.isfinite(value),
+                    f'Missing movement diagnostic {field}')
+        return view
+
+    def position(state, player_id, required=True):
+        rows = (state.get('stage') or {}).get('players', [])
+        row = next((row for row in rows if row.get('player_id') == player_id), None)
+        if row is None and not required:
+            return None
+        require(row is not None, 'Movement test lost a player')
+        values = row.get('values') or {}
+        point = (values.get('x'), values.get('y'))
+        valid = all(type(value) in (int, float) and math.isfinite(value) for value in point)
+        if not valid and not required:
+            return None
+        require(valid,
+                'Movement test needs live player coordinates')
+        return point
+
+    def sample_pair():
+        pair = {seat.name: seat.sample() for seat in (host, guest)}
+        # Moving and dashing collects real XP. Complete incidental native
+        # choices so an ordinary level-up cannot stall the movement check.
+        if (pair['host'].get('stage_menu') or {}).get('leveled') and all(
+                (peer.get('upgrade') or {}).get('leveled') and
+                (peer.get('upgrade') or {}).get('controlsFree') for peer in pair.values()):
+            choices = {seat.name: seat.send('upgrade_select')['result'] for seat in (guest, host)}
+            data.setdefault('intervening_levelups', []).append(choices)
+        return pair
+
+    def wait_frames(seat, count):
+        first = seat.sample()['frame']
+        return bridge.poll(lambda: seat.sample() if seat.sample()['frame'] >= first + count else None, 8)
+
+    def settle(required_ack):
+        settled = []
+        required_epoch = prediction(guest.sample()).get('epoch')
+
+        def converged():
+            pair = sample_pair()
+            view = prediction(pair['guest'])
+            server = position(pair['host'], guest_id, required=False)
+            if server is None:
+                return None
+            local = (view['local_x'], view['local_y'])
+            error = math.dist(local, server)
+            if (view.get('epoch') == required_epoch and view['last_ack'] < required_ack) or error > 2.0:
+                settled.clear()
+                return None
+            stamp = pair['guest']['frame']
+            if not settled or settled[-1]['frame'] != stamp:
+                settled.append({'frame': stamp, 'local': local, 'host': server, 'error': error})
+            if len(settled) < 2:
+                return None
+            require(math.dist(settled[-1]['host'], settled[-2]['host']) <= 0.5,
+                    'Host kept moving after the guest released input')
+            if 'camera_x' in view and 'camera_y' in view:
+                require(math.dist(local, (view['camera_x'], view['camera_y'])) <= 2.0,
+                        'Guest camera did not follow its predicted position')
+            return {'samples': settled, 'prediction': view}
+
+        return bridge.poll(converged, 12)
+
+    host.send('move_stop')
+    guest.send('move_stop')
+    data['latency'] = guest.send('movement_delay_160')['result']
+    configured = prediction(guest.sample())
+    require(configured.get('test_one_way_ms') == 80 and configured.get('test_jitter_ms') == 15,
+            'Movement latency simulation was not configured for 80 ms each way with 15 ms jitter')
+    data['initial'] = settle(prediction(guest.sample())['last_sent'])
+    data['phases'] = []
+
+    for verb, axis in (('move_right', (1, 0)), ('move_left', (-1, 0)), ('move_diag', (1, 1))):
+        before = prediction(guest.sample())
+        phase = {'command': verb, 'before': before}
+        data['phases'].append(phase)
+        guest.send(verb)
+        moved = wait_frames(guest, 24)
+        after = prediction(moved)
+        delta = (after['local_x'] - before['local_x'], after['local_y'] - before['local_y'])
+        require(math.dist((0, 0), delta) > 8, 'Guest input did not move the predicted character')
+        require(all(component * direction > 0 for component, direction in zip(delta, axis) if direction),
+                'Guest prediction moved in the wrong direction')
+        phase['moving'] = after
+        response = after.get('last_input_response') or {}
+        require(response.get('before_ack') and response.get('distance', 0) > 0 and response.get('frames', 99) <= 2,
+                'Guest input did not change the native character position within two frames before acknowledgement')
+        stopped = guest.send('move_stop')
+        phase['settled'] = settle(prediction(stopped)['last_sent'])
+        require(phase['settled']['prediction'].get('predicted_before_ack', 0) > 0,
+                'Guest movement was never predicted before host acknowledgement')
+
+    guest.send('move_right')
+    wait_frames(guest, 12)
+    data['pause_request'] = host.send('pause_stage')['result']
+
+    def both_paused():
+        pair = sample_pair()
+        return pair if (pair['host'].get('stage_menu') or {}).get('paused') and (
+            pair['guest'].get('hasHostPaused') or pair['guest'].get('waiting_for_party') or
+            prediction(pair['guest']).get('blocked')) else None
+
+    data['paused'] = bridge.poll(both_paused, 10)
+    paused_position = prediction(wait_frames(guest, 12))
+    later_position = prediction(wait_frames(guest, 12))
+    require(math.dist((paused_position['local_x'], paused_position['local_y']),
+                      (later_position['local_x'], later_position['local_y'])) <= 0.5,
+            'Guest prediction kept moving while the host paused')
+    guest.send('move_stop')
+    data['resume_request'] = host.send('pause_back')['result']
+    bridge.poll(lambda: True if not (host.sample().get('stage_menu') or {}).get('paused') and
+                not prediction(guest.sample()).get('blocked') else None, 10)
+    data['after_pause'] = settle(prediction(guest.sample())['last_sent'])
+    print('Delayed guest inputs predicted locally and converged after release, reversal, diagonal movement and pause.', flush=True)
+
+    # The diagonal phase ends beside the right-hand spawn pillar. Return to
+    # the open spawn row before measuring the native Dash distance.
+    guest.send('move_up')
+    wait_frames(guest, 24)
+    stopped = guest.send('move_stop')
+    data['dash_open_row'] = settle(prediction(stopped)['last_sent'])
+    guest.send('move_right')
+    wait_frames(guest, 12)
+    stopped = guest.send('move_stop')
+    data['dash_start'] = settle(prediction(stopped)['last_sent'])
+    data['dash'] = verify_guest_dash(host, guest, sample_pair)
+    data['after_dash'] = settle(prediction(guest.sample())['last_sent'])
+
+    remote_before = prediction(guest.sample()).get('remote_interpolations', 0)
+    data['remote_start'] = position(host.sample(), 0)
+    host.send('move_right')
+    wait_frames(host, 24)
+    host.send('move_stop')
+
+    def remote_converged():
+        pair = sample_pair()
+        view = prediction(pair['guest'])
+        server = position(pair['host'], 0, required=False)
+        rendered = position(pair['guest'], 0, required=False)
+        if server is None or rendered is None:
+            return None
+        if math.dist(server, data['remote_start']) <= 8 or math.dist(server, rendered) > 2:
+            return None
+        return {'host': server, 'guest': rendered, 'prediction': view} if view.get(
+            'remote_interpolations', 0) > remote_before else None
+
+    data['remote_finished'] = bridge.poll(remote_converged, 12)
+    require(data['remote_finished']['prediction'].get('delayed_command_count', 0) > 0 and
+            data['remote_finished']['prediction'].get('delayed_snapshot_count', 0) > 0,
+            'Movement messages did not pass through both simulated delay queues')
+    data['latency_off'] = guest.send('movement_delay_off')['result']
+    data['final'] = settle(prediction(guest.sample())['last_sent'])
+    guest.send('screenshot')
+    shutil.copy2(guest.root / 'startup.png', evidence / 'guest-predicted-movement.png')
+    (guest.root / 'startup.png').unlink()
+    print('Guest Dash reconciled, and the host character used remote interpolation.', flush=True)
+
+
+def verify_ollie_merch(host, guest, data):
+    guest_id = guest.sample()['clientID']
+    data['owner_skill'] = host.send('merch_owner_skill')['result']
+
+    def skills(owner, visitor):
+        state = host.sample()
+        rows = {row['player_id']: row for row in (state.get('merch_fixture') or {}).get('players', [])}
+        return state if rows.get(0, {}).get('has_merch_skill') == owner and rows.get(guest_id, {}).get('has_merch_skill') == visitor else None
+
+    data['different_skills'] = bridge.poll(lambda: skills(True, False), 10)
+    data['spawn'] = host.send('merch_at_guest')['result']
+    data['ineligible_collision'] = host.send('merch_collision_guest')['result']
+    start = host.sample()['frame']
+
+    def remained():
+        state = host.sample()
+        fixture = state.get('merch_fixture') or {}
+        merch = fixture.get('merch', {})
+        blocked = fixture.get('collision', {}).get('blocked', 0)
+        return state if state['frame'] >= start + 30 and blocked > 0 and merch.get('exists') and not merch.get('picked') else None
+
+    data['ineligible_preserved'] = bridge.poll(remained, 10)
+    baseline = data['ineligible_preserved']['merch_fixture']['collision']['eligible']
+    data['guest_skill'] = host.send('merch_guest_skill')['result']
+    data['both_skilled'] = bridge.poll(lambda: skills(True, True), 10)
+    data['pickup_levelups'] = []
+    collision_sent = False
+
+    for _ in range(16):
+        def next_event():
+            nonlocal collision_sent
+            pair = {seat.name: seat.sample() for seat in (host, guest)}
+            state = pair['host']
+            menu = state.get('stage_menu') or {}
+            if menu.get('leveled') and all((peer.get('upgrade') or {}).get('leveled') and
+                                          (peer.get('upgrade') or {}).get('controlsFree') for peer in pair.values()):
+                return 'levelup', pair
+            fixture = state.get('merch_fixture') or {}
+            merch = fixture.get('merch', {})
+            collision = fixture.get('collision', {})
+            if menu.get('paused'):
+                return None
+            if collision.get('eligible', 0) > baseline and collision.get('last_collector') == guest_id and (
+                    not merch.get('exists') or merch.get('picked')):
+                return 'collected', pair
+            if not collision_sent and merch.get('exists'):
+                data['eligible_collision'] = host.send('merch_collision_guest')['result']
+                collision_sent = True
+            return None
+
+        event, pair = bridge.poll(next_event, 12)
+        if event == 'collected':
+            data['eligible_collected'] = pair['host']
+            break
+        data['pickup_levelups'].append({seat.name: seat.send('upgrade_select')['result'] for seat in (guest, host)})
+        frame = host.sample()['frame']
+        bridge.poll(lambda: host.sample() if host.sample()['frame'] >= frame + 30 else None, 5)
+    require('eligible_collected' in data, 'Eligible Ollie did not complete the native merch collision')
+    require(data['eligible_collected']['merch_fixture']['active_player_context'] == 0,
+            'Merch collection left the wrong player context active')
+    print('An Ollie without the skill left the merch available; after learning it, the same guest collected it safely.', flush=True)
 
 
 def verify_guest_fixes(host, guest, evidence, mode, data):

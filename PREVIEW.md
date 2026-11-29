@@ -1,8 +1,20 @@
 # Preview 3 playtest notes
 
-**v1.4.13-team-preview.3** for Steam HoloCure 0.7.1746645739 on Windows x64. To install over PippleCultist's multiplayer mod, close the game, back up the multiplayer DLL and replace it in `mods/aurie` on each PC. Full setup is in the player guide.
+**v1.4.14-team-preview.3** for Steam HoloCure 0.7.1746645739 on Windows x64. To install over PippleCultist's multiplayer mod, close the game, back up the multiplayer DLL and replace it in `mods/aurie` on each PC. Full setup is in the player guide.
 
 The LAN tests below used two copies on one PC and separate save profiles. The test build has extra controls for setting up situations like a particular box roll. The player download has those controls turned off. The original saves and game files matched before and after testing.
+
+## Movement in 1.4.14
+
+With an added 80 ms delay each way and up to 15 ms jitter, guest walking started within one frame, before the host acknowledged the input. Right, left and diagonal movement all settled at the host's position after release, and the camera followed the guest. Pausing stopped movement; resuming cleared the old input epoch and both positions agreed again.
+
+Guest Dash moved 100.125 game units on a clear route and settled at the same position on both screens. The host's moving character used the guest's interpolation buffer, and enemy draw interpolation ran during combat. Both games quit normally. The independent movement model also passed speed changes, old snapshots and skipped acknowledgements.
+
+The artificial delay covered movement commands and player snapshots. It did not delay every message on the connection, and this was not an internet Steam test. The successful run covered the ordinary pause menu. A level-up interrupted an earlier partial run; it is not counted as a completed movement check here.
+
+## Ollie pickup fix in 1.4.14
+
+Both players used Ollie. The host had Simp Of All Time and the guest did not. The guest's collision left the merch on the ground without crashing. After learning the skill, the guest collected that same pickup. Their heal queue and buff updated, their HP dropped from 30 to 25, and the host's heal queue stayed unchanged. The active player context returned to the host. Both games quit normally.
 
 ## Guest fixes in 1.4.13
 

@@ -16,7 +16,7 @@ def main():
     parser.add_argument('verb', choices=('snapshot', 'inspect', 'screenshot', 'confirm', 'startup_next',
         'host_lan', 'join_loopback', 'quit', 'open_character', 'selector_select', 'selector_left',
         'selector_right', 'selector_up', 'selector_down', 'ready', 'open_stage', 'start_stage',
-        'pause_stage', 'pause_down', 'pause_confirm', 'show_team', 'show_report', 'hide_panels'))
+        'pause_stage', 'pause_down', 'pause_confirm', 'pause_back', 'show_team', 'show_report', 'hide_panels'))
     parser.add_argument('--pid', required=True, type=int)
     args = parser.parse_args()
     root = ROOT / 'local/instances' / args.seat

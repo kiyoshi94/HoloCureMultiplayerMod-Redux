@@ -2,6 +2,16 @@
 
 Changes since PippleCultist's multiplayer mod, newest first. The current download includes all three previews.
 
+## Preview 3, update 1.4.14
+
+- Guests now predict their own movement and camera locally. The host confirms each input, and the guest blends small corrections into the movement.
+- Added a short smoothing buffer for teammates and enemy drawing on guest screens.
+- Movement packets now carry sequence numbers. Pausing clears old movement, and Dash, death and large position changes reset or rebase the prediction.
+- Fixed the host crash when one Ollie touched merch without having Simp Of All Time. That Ollie leaves the pickup available for a player who has the skill. Eligible pickups use the collecting player's build.
+- Removed more temporary allocations from the guest's input checks.
+
+Everyone needs this version. The movement messages have changed.
+
 ## Preview 3, hotfix 1.4.13
 
 - Fixed a guest crash on loading Grassy Plains (Night). Some XP pickups start without the animation data that the mod expected.

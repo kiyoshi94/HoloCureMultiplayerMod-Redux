@@ -1,6 +1,6 @@
 # HoloCure co-op expansion workspace
 
-Based on [PippleCultist's mod](https://github.com/PippleCultist/HoloCureMultiplayerMod), commit `405d501468e8ea687b8c5142f7050ce183568149`. Original source and AGPL license are retained. No expansion release is ready to install.
+Based on [PippleCultist's mod](https://github.com/PippleCultist/HoloCureMultiplayerMod), commit `405d501468e8ea687b8c5142f7050ce183568149`. Original source and AGPL license are retained. Current installation instructions and test results are in [the player guide](docs/player-guide/README.txt) and [PREVIEW.md](PREVIEW.md). The dated notes below record earlier development.
 
 ## Observed results (2026-11-10)
 
@@ -36,7 +36,7 @@ The original Steam DLL and every changed private component have backups. The off
 
 Machine-specific commands and test reports remain in `local/`. Scorer unit tests reject incomplete or stale evidence; they are harness controls, not simulated gameplay proof.
 
-## Remaining gates
+## Early work notes (2026-11-10)
 
 1. Preserve the passing focused combat/report and corrected layout check. Input-driven movement, healing, live upgrades and long-run coverage remain unverified.
 2. Preserve the completed parsing, queue/reset, input-memory and partial-LAN-read fixes with their targeted tests. Remaining stability issues are listed in `BUGS.md`; reported upstream upgrade crashes are not claimed fixed.

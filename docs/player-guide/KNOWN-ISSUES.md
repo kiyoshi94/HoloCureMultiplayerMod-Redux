@@ -8,6 +8,8 @@ Use the same DLL on every PC. LAN still lets different versions try to join. If 
 
 **Duets and stats.** An instant special might land before the second player triggers theirs. Only supported hits during the overlap get the bonus. The F7 totals can also miss damage or healing from effects the mod doesn't track.
 
+**Guest movement.** Walking and the camera are predicted locally, with the host confirming the result. Hits, pickups and Dash still use the host's result. A sudden speed change, teleport or an uneven connection can cause a position correction. Teammates and enemy drawing use a short smoothing buffer.
+
 **Guest combat feedback.** This update sends combat sounds and numeric damage text from the host. Some text labels such as MISS are outside the current damage message. Sound and damage events are capped during busy frames to keep their network traffic bounded.
 
 ## Things that still need a run
