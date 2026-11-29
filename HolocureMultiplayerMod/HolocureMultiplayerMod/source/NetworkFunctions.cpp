@@ -1,6 +1,8 @@
 #include <WinSock2.h> // Before Windows.h transitively included by the mod headers.
 #include "NetworkFunctions.h"
 #include "CombatFeedback.h"
+#include "MovementPrediction.h"
+#include "TestBridge.h"
 #include "ModuleMain.h"
 #include "ScriptFunctions.h"
 #include "CodeEvents.h"
@@ -821,6 +823,9 @@ inline void getInputState(const char* inputName, size_t playerIndex, RValue& res
 	RValue name(inputName), index(static_cast<double>(playerIndex));
 	RValue* args[] = { &name, &index };
 	origInputCheckScript(globalInstance, nullptr, result, 2, args);
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    CoopTestBridge::OverrideHeldInput(inputName, result);
+#endif
 }
 
 namespace
@@ -1033,7 +1038,11 @@ int sendBytesToPlayer(uint32_t playerID, char* outputBuffer, int length, network
 			steamPlayerID = clientIDToSteamIDMap[playerID];
 			steamPlayerConnection = steamIDToConnectionMap[steamPlayerID];
 		}
-		int messageSendFlags = networkingMessageType == NETWORKING_MESSAGE_USING_UDP ? k_nSteamNetworkingSend_UnreliableNoNagle : k_nSteamNetworkingSend_Reliable;
+		int messageSendFlags = k_nSteamNetworkingSend_Reliable;
+        if (networkingMessageType == NETWORKING_MESSAGE_USING_UDP)
+            messageSendFlags = k_nSteamNetworkingSend_UnreliableNoNagle;
+        else if (networkingMessageType == NETWORKING_MESSAGE_RELIABLE_MOVEMENT)
+            messageSendFlags = k_nSteamNetworkingSend_ReliableNoNagle;
 		EResult res = SteamNetworkingSockets()->SendMessageToConnection(steamPlayerConnection.curConnection, outputBuffer, length, messageSendFlags, nullptr);
 		if (res != k_EResultOK)
 		{
@@ -1044,158 +1053,41 @@ int sendBytesToPlayer(uint32_t playerID, char* outputBuffer, int length, network
 	return length;
 }
 
-struct messageInputAim
-{
-	float direction;
-	char isDirHeld;
-
-	messageInputAim(char isDirHeld, float direction) : isDirHeld(isDirHeld), direction(direction)
-	{
-	}
-
-	messageInputAim(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		readByteBufferToFloat(&direction, messageBuffer, startBufferPos);
-		readByteBufferToChar(&isDirHeld, messageBuffer, startBufferPos);
-	}
-
-	void serialize(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		writeCharToByteBuffer(messageBuffer, MESSAGE_INPUT_AIM, startBufferPos);
-		writeFloatToByteBuffer(messageBuffer, direction, startBufferPos);
-		writeCharToByteBuffer(messageBuffer, isDirHeld, startBufferPos);
-	}
-};
-
-struct messageInputNoAim
-{
-	float direction;
-	char isDirHeld;
-
-	messageInputNoAim(char isDirHeld, float direction) : isDirHeld(isDirHeld), direction(direction)
-	{
-	}
-
-	messageInputNoAim(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		readByteBufferToChar(&isDirHeld, messageBuffer, startBufferPos);
-		readByteBufferToFloat(&direction, messageBuffer, startBufferPos);
-	}
-
-	void serialize(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		writeCharToByteBuffer(messageBuffer, MESSAGE_INPUT_NO_AIM, startBufferPos);
-		writeCharToByteBuffer(messageBuffer, isDirHeld, startBufferPos);
-		writeFloatToByteBuffer(messageBuffer, direction, startBufferPos);
-	}
-};
-
-struct messageInputMouseFollow
-{
-	float direction;
-	char isDirHeld;
-
-	messageInputMouseFollow(char isDirHeld, float direction) : isDirHeld(isDirHeld), direction(direction)
-	{
-	}
-
-	messageInputMouseFollow(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		readByteBufferToFloat(&direction, messageBuffer, startBufferPos);
-		readByteBufferToChar(&isDirHeld, messageBuffer, startBufferPos);
-	}
-
-	void serialize(char* messageBuffer)
-	{
-		int startBufferPos = 0;
-		writeCharToByteBuffer(messageBuffer, MESSAGE_INPUT_MOUSEFOLLOW, startBufferPos);
-		writeFloatToByteBuffer(messageBuffer, direction, startBufferPos);
-		writeCharToByteBuffer(messageBuffer, isDirHeld, startBufferPos);
-	}
-};
-
 int receiveInputMessage(uint32_t playerID, MessageTypes messageType)
 {
-	int curMessageLen = -1;
-	bool isPlayerMoving = false;
-	bool isDownHeld = false;
-	bool isUpHeld = false;
-	bool isLeftHeld = false;
-	bool isRightHeld = false;
-	float direction = 0;
-	switch (messageType)
-	{
-		case MESSAGE_INPUT_AIM:
-		{
-			const int inputMessageLen = sizeof(messageInputAim);
-			char inputMessage[inputMessageLen];
-			curMessageLen = inputMessageLen;
-			int result = -1;
-			if ((result = receiveBytesFromPlayer(playerID, inputMessage, inputMessageLen)) <= 0)
-			{
-				return result;
-			}
-			messageInputAim curMessage = messageInputAim(inputMessage);
-			isDownHeld = curMessage.isDirHeld & 0b0001;
-			isUpHeld = curMessage.isDirHeld & 0b0010;
-			isLeftHeld = curMessage.isDirHeld & 0b0100;
-			isRightHeld = curMessage.isDirHeld & 0b1000;
-			isPlayerMoving = isDownHeld || isUpHeld || isLeftHeld || isRightHeld;
-			direction = curMessage.direction;
-			break;
-		}
-		case MESSAGE_INPUT_NO_AIM:
-		{
-			const int inputMessageLen = sizeof(messageInputNoAim);
-			char inputMessage[inputMessageLen];
-			curMessageLen = inputMessageLen;
-			int result = -1;
-			if ((result = receiveBytesFromPlayer(playerID, inputMessage, inputMessageLen)) <= 0)
-			{
-				return result;
-			}
-			messageInputNoAim curMessage = messageInputNoAim(inputMessage);
-			isDownHeld = curMessage.isDirHeld & 0b0001;
-			isUpHeld = curMessage.isDirHeld & 0b0010;
-			isLeftHeld = curMessage.isDirHeld & 0b0100;
-			isRightHeld = curMessage.isDirHeld & 0b1000;
-			isPlayerMoving = isDownHeld || isUpHeld || isLeftHeld || isRightHeld;
-			direction = curMessage.direction;
-			break;
-		}
-		case MESSAGE_INPUT_MOUSEFOLLOW:
-		{
-			const int inputMessageLen = sizeof(messageInputMouseFollow);
-			char inputMessage[inputMessageLen];
-			curMessageLen = inputMessageLen;
-			int result = -1;
-			if ((result = receiveBytesFromPlayer(playerID, inputMessage, inputMessageLen)) <= 0)
-			{
-				return result;
-			}
-			messageInputMouseFollow curMessage = messageInputMouseFollow(inputMessage);
-			isDownHeld = curMessage.isDirHeld & 0b0001;
-			isUpHeld = curMessage.isDirHeld & 0b0010;
-			isLeftHeld = curMessage.isDirHeld & 0b0100;
-			isRightHeld = curMessage.isDirHeld & 0b1000;
-			isPlayerMoving = isDownHeld || isUpHeld || isLeftHeld || isRightHeld;
-			direction = curMessage.direction;
-			break;
-		}
-	}
-
-	clientMovementData inputData = clientMovementData(messageType, direction, isPlayerMoving, isDownHeld, isUpHeld, isLeftHeld, isRightHeld);
+    constexpr int payloadLength = 13;
+    char payload[payloadLength];
+    const int received = receiveBytesFromPlayer(playerID, payload, payloadLength);
+    if (received != payloadLength) return received <= 0 ? received : -1;
+    int offset = 0;
+    uint32_t epoch = 0, sequence = 0;
+    float direction = 0;
+    char flags = 0;
+    readByteBufferToLong(&epoch, payload, offset);
+    readByteBufferToLong(&sequence, payload, offset);
+    readByteBufferToFloat(&direction, payload, offset);
+    readByteBufferToChar(&flags, payload, offset);
+    if (!isHost || !std::isfinite(direction) || sequence == 0 ||
+        (static_cast<unsigned char>(flags) & 0xf0) != 0) return -1;
+    if (epoch != MovementPrediction::HostEpoch()) return payloadLength;
+    const unsigned char held = static_cast<unsigned char>(flags);
+    clientMovementData input(messageType, direction, held != 0,
+        held & 1, held & 2, held & 4, held & 8);
+    input.sequence = sequence;
+    input.epoch = epoch;
     lastTimeReceivedMoveDataMapLock.acquire();
-    auto& pending=lastTimeReceivedMoveDataMap.try_emplace(playerID,0,0).first->second.data;
-    if (pending.size()>=4) pending.pop(); // Prefer fresh direction changes to old input.
-    pending.push(inputData);
+    if (epoch == MovementPrediction::HostEpoch()) {
+        auto& queue = lastTimeReceivedMoveDataMap.try_emplace(playerID, 0, 0).first->second;
+        if (sequence > queue.lastAcceptedSequence) {
+            // A long stall must not turn into unlimited catch-up movement.
+            // Normal RTT/jitter fits the retained two-second command window.
+            if (queue.data.size() >= 128) queue.data.pop();
+            queue.data.push(input);
+            queue.lastAcceptedSequence = sequence;
+        }
+    }
     lastTimeReceivedMoveDataMapLock.release();
-	return curMessageLen;
+    return payloadLength;
 }
 
 void processInputMessage(clientMovementData data, uint32_t playerID)
@@ -1252,6 +1144,7 @@ void ClearPendingMovement()
 {
     lastTimeReceivedMoveDataMapLock.acquire();
     lastTimeReceivedMoveDataMap.clear();
+    MovementPrediction::ResetHostInputs();
     lastTimeReceivedMoveDataMapLock.release();
 }
 
@@ -1274,7 +1167,11 @@ void handleInputMessage(CInstance* Self)
         state.numEarlyUpdates=static_cast<int>(steps-count);
     }
     lastTimeReceivedMoveDataMapLock.release();
-    for (unsigned i=0;i<count;++i) processInputMessage(input[i],playerID);
+    for (unsigned i = 0; i < count; ++i) {
+        if (input[i].epoch != MovementPrediction::HostEpoch()) continue;
+        processInputMessage(input[i], playerID);
+        MovementPrediction::HostProcessed(playerID, input[i].sequence);
+    }
 }
 
 int receiveRoomMessage(uint32_t playerID)
@@ -1372,6 +1269,7 @@ void handleInstanceCreateMessage()
 				setInstanceVariable(curInstance, GML_image_speed, RValue(0));
 				setInstanceVariable(curInstance, GML_transparent, curData.transparent);
 			}
+			MovementPrediction::ObserveEntity(clientInstanceMap.at(curData.instanceID));
 		}
 
 	} while (true);
@@ -1441,6 +1339,7 @@ void handleInstanceUpdateMessage()
 			}
 
 			setInstanceVariable(instance, GML_image_index, RValue(curData.truncatedImageIndex));
+			MovementPrediction::ObserveEntity(instance);
 		}
 
 	} while (true);
@@ -1487,6 +1386,7 @@ void handleInstanceDeleteMessage()
 				continue;
 			}
 			// TODO: Could probably cache the instance or deactivate it instead of destroying it
+			MovementPrediction::ForgetEntity(instanceFind->second);
 			g_ModuleInterface->CallBuiltin("instance_destroy", { instanceFind->second });
 			clientInstanceMap.erase(instanceID);
 		}
@@ -1532,20 +1432,13 @@ void handleClientPlayerDataMessage()
 		clientPlayerDataMessageQueueLock.release();
 
 		playerData clientPlayerData = clientPlayer.data;
+        if (!MovementPrediction::ObservePlayer(clientPlayerData)) continue;
 		uint32_t playerID = clientPlayerData.m_playerID;
 		memcpy(&playerDataMap[playerID], &clientPlayerData, sizeof(playerData));
-
-		if (playerID == clientID)
-		{
-			clientCamPosX = clientPlayerData.xPos;
-			clientCamPosY = clientPlayerData.yPos;
-		}
 
 		if (isPlayerCreatedMap[playerID])
 		{
 			RValue& instance = playerMap[playerID];
-			setInstanceVariable(instance, GML_x, RValue(clientPlayerData.xPos));
-			setInstanceVariable(instance, GML_y, RValue(clientPlayerData.yPos));
 			setInstanceVariable(instance, GML_image_xscale, RValue(clientPlayerData.imageXScale));
 			setInstanceVariable(instance, GML_image_yscale, RValue(clientPlayerData.imageYScale));
 			setInstanceVariable(instance, GML_direction, RValue(clientPlayerData.direction));
@@ -3953,51 +3846,31 @@ int sendInputMessage(uint32_t playerID)
 	getInputState("right", 0, isRightHeld);
 
 	RValue returnVal;
-	RValue** args = new RValue*[5];
-	args[0] = new RValue();
-	args[1] = new RValue("aim_left");
-	args[2] = new RValue("aim_right");
-	args[3] = new RValue("aim_up");
-	args[4] = new RValue("aim_down");
-	origInputDirectionScript(globalInstance, nullptr, returnVal, 5, args);
+    RValue aimArgs[] = {RValue(), RValue("aim_left"), RValue("aim_right"), RValue("aim_up"), RValue("aim_down")};
+    RValue* args[] = {&aimArgs[0], &aimArgs[1], &aimArgs[2], &aimArgs[3], &aimArgs[4]};
+    origInputDirectionScript(globalInstance, nullptr, returnVal, 5, args);
 
 	char isDirHeld = (isDownHeld.ToBoolean() << 0) | (isUpHeld.ToBoolean() << 1) | (isLeftHeld.ToBoolean() << 2) | (isRightHeld.ToBoolean() << 3);
 
-	if (returnVal.m_Kind == VALUE_UNDEFINED)
-	{
-		if (getInstanceVariable(playerMap[clientID], GML_mouseFollowMode).ToBoolean())
-		{
-			const int inputMessageLen = sizeof(messageInputMouseFollow) + 1;
-			char inputMessage[inputMessageLen];
-			RValue xPos = getInstanceVariable(playerMap[clientID], GML_x);
-			RValue yPos = getInstanceVariable(playerMap[clientID], GML_y);
-			RValue mouseX;
-			RValue mouseY;
-			g_ModuleInterface->GetBuiltin("mouse_x", nullptr, NULL_INDEX, mouseX);
-			g_ModuleInterface->GetBuiltin("mouse_y", nullptr, NULL_INDEX, mouseY);
-			mouseY.m_Real += 16;
-			float direction = static_cast<float>(g_ModuleInterface->CallBuiltin("point_direction", { xPos, yPos, mouseX, mouseY }).ToDouble());
-			messageInputMouseFollow sendMessage = messageInputMouseFollow(isDirHeld, direction);
-			sendMessage.serialize(inputMessage);
-			return sendBytesToPlayer(playerID, inputMessage, inputMessageLen, NETWORKING_MESSAGE_USING_UDP);
-		}
-		else
-		{
-			const int inputMessageLen = sizeof(messageInputNoAim) + 1;
-			char inputMessage[inputMessageLen];
-			messageInputNoAim sendMessage = messageInputNoAim(isDirHeld, static_cast<float>(getInstanceVariable(playerMap[clientID], GML_direction).ToDouble()));
-			sendMessage.serialize(inputMessage);
-			return sendBytesToPlayer(playerID, inputMessage, inputMessageLen, NETWORKING_MESSAGE_USING_UDP);
-		}
-	}
-	else
-	{
-		const int inputMessageLen = sizeof(messageInputAim) + 1;
-		char inputMessage[inputMessageLen];
-		messageInputAim sendMessage = messageInputAim(isDirHeld, static_cast<float>(returnVal.ToDouble()));
-		sendMessage.serialize(inputMessage);
-		return sendBytesToPlayer(playerID, inputMessage, inputMessageLen, NETWORKING_MESSAGE_USING_UDP);
-	}
+    MessageTypes kind = MESSAGE_INPUT_AIM;
+    float direction = 0;
+    if (returnVal.m_Kind == VALUE_UNDEFINED) {
+        if (getInstanceVariable(playerMap[clientID], GML_mouseFollowMode).ToBoolean()) {
+            kind = MESSAGE_INPUT_MOUSEFOLLOW;
+            RValue mouseX, mouseY;
+            g_ModuleInterface->GetBuiltin("mouse_x", nullptr, NULL_INDEX, mouseX);
+            g_ModuleInterface->GetBuiltin("mouse_y", nullptr, NULL_INDEX, mouseY);
+            mouseY.m_Real += 16;
+            direction = static_cast<float>(g_ModuleInterface->CallBuiltin("point_direction", {
+                getInstanceVariable(playerMap[clientID], GML_x),
+                getInstanceVariable(playerMap[clientID], GML_y), mouseX, mouseY}).ToDouble());
+        } else {
+            kind = MESSAGE_INPUT_NO_AIM;
+            direction = static_cast<float>(getInstanceVariable(playerMap[clientID], GML_direction).ToDouble());
+        }
+    } else direction = static_cast<float>(returnVal.ToDouble());
+    return MovementPrediction::SubmitInput(kind, direction, static_cast<unsigned char>(isDirHeld));
+
 }
 
 int sendAllRoomMessage()
@@ -4119,6 +3992,7 @@ int sendAllClientPlayerDataMessage()
 		char truncatedImageIndex = static_cast<char>(getInstanceVariable(curPlayerInstance, GML_image_index).ToDouble());
 		playerData curData(xPos, yPos, imageXScale, imageYScale, direction, spriteIndex, curHP, maxHP, curAttack, curSpeed, curCrit, curHaste, curPickupRange, specialMeter, truncatedImageIndex, curPlayer.first);
 		curData.supportTime = SupportItems::Remaining(curPlayer.first);
+        MovementPrediction::FillHostState(curData, curPlayerInstance);
 		messageClientPlayerData sendMessage = messageClientPlayerData(curData);
 		sendMessage.serialize(inputMessage);
 		for (auto& curClientIDMapping : clientIDToSteamIDMap)

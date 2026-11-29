@@ -696,6 +696,10 @@ struct playerData
 	short curPickupRange;
 	short specialMeter;
 	short supportTime = 0;
+    uint32_t movementEpoch = 0;
+    uint32_t movementAck = 0;
+    uint32_t movementTick = 0;
+    unsigned char movementFlags = 0;
 	char truncatedImageIndex;
 
 	playerData() : m_playerID(0), xPos(0), yPos(0), imageXScale(0), imageYScale(0), direction(0), spriteIndex(0), curHP(0), maxHP(0),
@@ -917,7 +921,7 @@ struct levelUpOption
 		writeStringToByteBuffer(messageBuffer, optionID, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, static_cast<short>(optionIcon), startBufferPos);
 		writeShortToByteBuffer(messageBuffer, static_cast<short>(optionIcon_Super), startBufferPos);
-		// The low bits are the category (0–4). The high bit marks an offered enchant.
+		// The low bits are the category (0â€“4). The high bit marks an offered enchant.
 		const auto category = static_cast<unsigned char>(weaponAndItemType);
 		writeCharToByteBuffer(messageBuffer, static_cast<char>(category | (isModsListNew ? 0x80 : 0)), startBufferPos);
 	}

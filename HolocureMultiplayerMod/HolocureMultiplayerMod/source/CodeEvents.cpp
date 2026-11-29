@@ -18,6 +18,7 @@
 #include "TeamLoot.h"
 #include "SupportItems.h"
 #include "CombatFeedback.h"
+#include "MovementPrediction.h"
 #include "steam/steam_api.h"
 #include <fstream>
 #include <iphlpapi.h>
@@ -304,6 +305,7 @@ void PlayerDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& A
 
 void resetAllData()
 {
+    MovementPrediction::Reset();
     CombatFeedback::Reset();
 	instanceToIDMap.clear();
 	pickupableToIDMap.clear();
@@ -522,6 +524,7 @@ void InputControllerObjectStep1Before(std::tuple<CInstance*, CInstance*, CCode*,
 				lastSentPingMessage = timeNum;
 			}
 			sendInputMessage(0);
+			MovementPrediction::Tick();
 		}
 	}
 }
@@ -618,6 +621,16 @@ void instanceSendMessage(CInstance* Self)
 			sendAllInstanceUpdateMessage();
 		}
 	}
+}
+
+void BaseMobDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& args)
+{
+    MovementPrediction::BeginEntityDraw(std::get<0>(args));
+}
+
+void BaseMobDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& args)
+{
+    MovementPrediction::EndEntityDraw(std::get<0>(args));
 }
 
 void EnemyStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
@@ -2873,21 +2886,117 @@ void LangOrbCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int
 	}
 }
 
+namespace {
+std::vector<bool> merchCollisionSwaps;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+uint64_t merchCollisionChecks = 0, merchCollisionBlocked = 0, merchCollisionEligible = 0;
+uint32_t merchLastCollector = 100000;
+const char* merchLastReason = "none";
+const char* merchSkillState = "none";
+#endif
+
+void blockMerchCollision(const char* reason)
+{
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    ++merchCollisionBlocked;
+    merchLastReason = reason;
+#else
+    (void)reason;
+#endif
+    callbackManagerInterfacePtr->CancelOriginalFunction();
+}
+
+bool hasNativeMerchSkill(CInstance* player)
+{
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    merchSkillState = "scripts_missing_or_not_struct";
+#endif
+    const auto scripts = getInstanceVariable(player, GML_scripts);
+    if (!g_ModuleInterface->CallBuiltin("is_struct", {scripts}).ToBoolean() ||
+        !g_ModuleInterface->CallBuiltin("variable_struct_exists", {scripts, "SimpOfAllTime"}).ToBoolean())
+        return false;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    merchSkillState = "skill_missing_or_not_struct";
+#endif
+    const auto skill = g_ModuleInterface->CallBuiltin("variable_struct_get", {scripts, "SimpOfAllTime"});
+    if (!g_ModuleInterface->CallBuiltin("is_struct", {skill}).ToBoolean() ||
+        !g_ModuleInterface->CallBuiltin("variable_struct_exists", {skill, "config"}).ToBoolean())
+        return false;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    merchSkillState = "config_missing_or_not_struct";
+#endif
+    const auto config = g_ModuleInterface->CallBuiltin("variable_struct_get", {skill, "config"});
+    if (!g_ModuleInterface->CallBuiltin("is_struct", {config}).ToBoolean() ||
+        !g_ModuleInterface->CallBuiltin("variable_struct_exists", {config, "healArray"}).ToBoolean())
+        return false;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    merchSkillState = "heal_array_type_check";
+#endif
+    return g_ModuleInterface->CallBuiltin("is_array", {
+        g_ModuleInterface->CallBuiltin("variable_struct_get", {config, "healArray"})}).ToBoolean();
+}
+}
+
 void HololiveMerchCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {
-	if (hasConnected)
-	{
-		if (isHost)
-		{
-			CInstance* Other = std::get<1>(Args);
-			uint32_t otherPlayerID = getPlayerID(getInstanceVariable(Other, GML_id).ToInstance());
-			if (lobbyPlayerDataMap[otherPlayerID].charName.compare("ollie") != 0)
-			{
-				callbackManagerInterfacePtr->CancelOriginalFunction();
-			}
-		}
-	}
+    merchCollisionSwaps.push_back(false);
+    if (!hasConnected) return;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    ++merchCollisionChecks;
+#endif
+    if (!isHost) {
+        blockMerchCollision("guest_replica");
+        return;
+    }
+    CInstance* collector = std::get<1>(Args);
+    if (!collector) {
+        blockMerchCollision("collector_unavailable");
+        return;
+    }
+    const auto playerID = getPlayerID(getInstanceVariable(collector, GML_id).ToInstance());
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    merchLastCollector = playerID;
+#endif
+    const auto lobby = lobbyPlayerDataMap.find(playerID);
+    // An Ollie without this skill can touch another Ollie's merch. Native
+    // collision code reads the collector's scripts.SimpOfAllTime directly.
+    if (lobby == lobbyPlayerDataMap.end() || lobby->second.charName != "ollie" ||
+        !TeamRevives::CanPickup(playerID) || !hasNativeMerchSkill(collector)) {
+        blockMerchCollision("ineligible_collector");
+        return;
+    }
+    const auto controller = g_ModuleInterface->CallBuiltin("instance_find", {objAttackControllerIndex, 0});
+    if (!playerManagerInstanceVar || !g_ModuleInterface->CallBuiltin("instance_exists", {controller}).ToBoolean()) {
+        blockMerchCollision("manager_or_controller_unavailable");
+        return;
+    }
+    swapPlayerDataPush(playerManagerInstanceVar, controller, playerID);
+    merchCollisionSwaps.back() = true;
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+    ++merchCollisionEligible;
+    merchLastReason = "eligible";
+#endif
 }
+
+void HololiveMerchCollisionPlayerAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>&)
+{
+    if (merchCollisionSwaps.empty()) return;
+    const bool swapped = merchCollisionSwaps.back();
+    merchCollisionSwaps.pop_back();
+    if (swapped && hasConnected && isHost && playerManagerInstanceVar)
+        swapPlayerDataPop(playerManagerInstanceVar,
+            g_ModuleInterface->CallBuiltin("instance_find", {objAttackControllerIndex, 0}));
+}
+
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+nlohmann::json TestMerchCollisionSnapshot()
+{
+    return {{"checks", merchCollisionChecks}, {"blocked", merchCollisionBlocked},
+        {"eligible", merchCollisionEligible}, {"last_reason", merchLastReason},
+        {"last_collector", merchLastCollector}, {"skill_check", merchSkillState},
+        {"context_depth", merchCollisionSwaps.size()}};
+}
+#endif
 
 void CoronetCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args)
 {

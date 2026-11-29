@@ -158,6 +158,7 @@
     <ClCompile Include="source\TeamLoot.cpp" />
     <ClCompile Include="source\SupportItems.cpp" />
     <ClCompile Include="source\CombatFeedback.cpp" />
+    <ClCompile Include="source\MovementPrediction.cpp" />
     <ClCompile Include="include\YYToolkit\YYTK_Shared_Types.cpp" />
     <ClCompile Include="source\BuiltinFunctions.cpp" />
     <ClCompile Include="source\Button.cpp" />
@@ -238,6 +239,8 @@
     <ClInclude Include="source\TeamLoot.h" />
     <ClInclude Include="source\TeamLootModel.h" />
     <ClInclude Include="source\CombatFeedback.h" />
+    <ClInclude Include="source\MovementPrediction.h" />
+    <ClInclude Include="source\MovementModel.h" />
     <ClInclude Include="source\BuiltinFunctions.h" />
     <ClInclude Include="source\Button.h" />
     <ClInclude Include="source\CodeEvents.h" />

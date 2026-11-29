@@ -481,6 +481,11 @@ void initHooks()
         return;
     }
     if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME,
+        "gml_Object_obj_BaseMob_Draw_0", BaseMobDrawBefore, BaseMobDrawAfter))) {
+        LogPrint(LOG_SEVERITY_ERROR, "Failed to register enemy movement smoothing");
+        return;
+    }
+    if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME,
         "gml_Object_obj_InputManager_Step_0",WaitingInputManagerStepBefore,nullptr))) {
         LogPrint(LOG_SEVERITY_ERROR,"Failed to register waiting input lock");
         return;
@@ -863,7 +868,7 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_langOrb_Collision_obj_Player");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_hololiveMerch_Collision_obj_Player", HololiveMerchCollisionPlayerBefore, nullptr)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterCodeEventCallback(MODNAME, "gml_Object_obj_hololiveMerch_Collision_obj_Player", HololiveMerchCollisionPlayerBefore, HololiveMerchCollisionPlayerAfter)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Object_obj_hololiveMerch_Collision_obj_Player");
 		return;
@@ -920,7 +925,13 @@ void initHooks()
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_input_binding_set");
 		return;
 	}
-	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_input_check", nullptr, nullptr, &origInputCheckScript)))
+	if (!AurieSuccess(callbackManagerInterfacePtr->RegisterScriptFunctionCallback(MODNAME, "gml_Script_input_check", nullptr,
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+        CoopTestBridge::InputCheckAfter,
+#else
+        nullptr,
+#endif
+        &origInputCheckScript)))
 	{
 		LogPrint(LOG_SEVERITY_ERROR, "Failed to register callback for %s", "gml_Script_input_check");
 		return;

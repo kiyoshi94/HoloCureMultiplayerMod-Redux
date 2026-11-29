@@ -17,6 +17,7 @@
 #include "DuetSpecials.h"
 #include "TeamLoot.h"
 #include "SupportItems.h"
+#include "MovementPrediction.h"
 #include <iphlpapi.h>
 #include <fstream>
 #include <thread>
@@ -2087,6 +2088,7 @@ extern std::unordered_map<uint32_t, clientMovementQueueData> lastTimeReceivedMov
 
 void cleanupPlayerGameData()
 {
+    MovementPrediction::Reset();
 	pendingAnvilUse.reset();
     pendingStampFinish=false;
 	stickerOptionMessageQueue.clear();

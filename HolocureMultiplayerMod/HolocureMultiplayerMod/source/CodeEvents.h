@@ -2,6 +2,9 @@
 #include <YYToolkit/YYTK_Shared.hpp>
 #include "CallbackManager/CallbackManagerInterface.h"
 #include "MessageStructs.h"
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+#include "nlohmann/json.hpp"
+#endif
 
 inline uint32_t getPlayerID(CInstance* currentPlayerPtr);
 
@@ -67,6 +70,8 @@ void StageManagerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RVal
 void CrateSpawnerCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CrateSpawnerStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void CamStepBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+void BaseMobDrawBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& args);
+void BaseMobDrawAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& args);
 void CloudMakerAlarmBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void BaseMobCreateAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void AttackCreateBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
@@ -135,6 +140,10 @@ void AcerolaJuiceCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*
 void SaplingCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void LangOrbCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void HololiveMerchCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+void HololiveMerchCollisionPlayerAfter(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
+#if defined(COOP_TEST_BRIDGE) && COOP_TEST_BRIDGE
+nlohmann::json TestMerchCollisionSnapshot();
+#endif
 void CoronetCollisionPlayerBefore(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void PlayerManagerOther23Before(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);
 void PlayerManagerOther23After(std::tuple<CInstance*, CInstance*, CCode*, int, RValue*>& Args);

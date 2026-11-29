@@ -7,7 +7,8 @@
 enum networkingMessageSendType
 {
 	NETWORKING_MESSAGE_USING_TCP,
-	NETWORKING_MESSAGE_USING_UDP
+	NETWORKING_MESSAGE_USING_UDP,
+    NETWORKING_MESSAGE_RELIABLE_MOVEMENT
 };
 
 struct clientMovementData
@@ -19,6 +20,8 @@ struct clientMovementData
 	bool isUpHeld;
 	bool isLeftHeld;
 	bool isRightHeld;
+    uint32_t sequence = 0;
+    uint32_t epoch = 0;
 
 	clientMovementData() : messageType(MESSAGE_INVALID), direction(0), isPlayerMoving(false), isDownHeld(false), isUpHeld(false), isLeftHeld(false), isRightHeld(false)
 	{
@@ -64,6 +67,7 @@ struct clientMovementQueueData
 	std::queue<clientMovementData> data;
 	uint32_t lastTimeNumUpdated;
 	int numEarlyUpdates;
+    uint32_t lastAcceptedSequence = 0;
 
 	clientMovementQueueData() : lastTimeNumUpdated(0), numEarlyUpdates(0)
 	{
@@ -77,7 +81,7 @@ struct clientMovementQueueData
 // TODO: Fix padding causing these structs to be larger than necessary
 struct messageClientPlayerData
 {
-	static constexpr int payloadLength = 4 + 7 * 4 + 8 * 2 + 1;
+	static constexpr int payloadLength = 4 + 7 * 4 + 8 * 2 + 1 + 3 * 4 + 1;
 	playerData data;
 
 	messageClientPlayerData(playerData data) : data(data)
@@ -104,6 +108,12 @@ struct messageClientPlayerData
 		readByteBufferToShort(&data.specialMeter, messageBuffer, startBufferPos);
 		readByteBufferToShort(&data.supportTime, messageBuffer, startBufferPos);
 		readByteBufferToChar(&data.truncatedImageIndex, messageBuffer, startBufferPos);
+        readByteBufferToLong(&data.movementEpoch, messageBuffer, startBufferPos);
+        readByteBufferToLong(&data.movementAck, messageBuffer, startBufferPos);
+        readByteBufferToLong(&data.movementTick, messageBuffer, startBufferPos);
+        char movementFlags = 0;
+        readByteBufferToChar(&movementFlags, messageBuffer, startBufferPos);
+        data.movementFlags = static_cast<unsigned char>(movementFlags);
 	}
 
 	void serialize(char* messageBuffer)
@@ -127,6 +137,10 @@ struct messageClientPlayerData
 		writeShortToByteBuffer(messageBuffer, data.specialMeter, startBufferPos);
 		writeShortToByteBuffer(messageBuffer, data.supportTime, startBufferPos);
 		writeCharToByteBuffer(messageBuffer, data.truncatedImageIndex, startBufferPos);
+        writeLongToByteBuffer(messageBuffer, data.movementEpoch, startBufferPos);
+        writeLongToByteBuffer(messageBuffer, data.movementAck, startBufferPos);
+        writeLongToByteBuffer(messageBuffer, data.movementTick, startBufferPos);
+        writeCharToByteBuffer(messageBuffer, data.movementFlags, startBufferPos);
 	}
 };
 

@@ -26,6 +26,7 @@
 #include "TeamLoot.h"
 #include "SupportItems.h"
 #include "CombatFeedback.h"
+#include "MovementPrediction.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -54,6 +55,14 @@ bool confirmPending = false, confirmChanged = false;
 std::uint64_t confirmFrame = 0, confirmOverrideCount = 0;
 Json lastConfirm = {{"status", "none"}, {"override_calls", 0}};
 std::string confirmBinding = "enter";
+bool movementInputActive = false;
+unsigned movementInputBits = 0;
+std::uint64_t movementInputExpires = 0;
+Json movementResponse = nullptr;
+bool movementProbePending = false;
+std::uint64_t movementProbeFrame = 0;
+double movementProbeX = 0, movementProbeY = 0;
+std::uint32_t movementProbeSequence = 0;
 
 [[noreturn]] void abortTest() {
     TerminateProcess(GetCurrentProcess(), 95);
@@ -585,6 +594,13 @@ bool liveLobbySeat() {
 Json lobbyAction(const std::string& verb) {
     if (!liveLobbySeat()) return {{"status", "rejected"}, {"error", "not_live_lan_lobby"}};
     const auto own = lobbyPlayerDataMap.find(clientID);
+    if (verb == "ollie_merch_lobby") {
+        const auto characters = g_ModuleInterface->CallBuiltin("variable_global_get", {"characterData"});
+        if (!g_ModuleInterface->CallBuiltin("ds_map_exists", {characters, "ollie"}).ToBoolean())
+            return {{"status", "rejected"}, {"error", "ollie_character_missing"}};
+        own->second.charName = "ollie";
+        return {{"status", "accepted"}, {"fixture_character", "ollie"}};
+    }
     if (verb == "reward_repro_lobby" || verb == "startup_repro_lobby" ||
         verb == "guest_night_lobby" || verb == "guest_pekora_lobby") {
         const bool guestHotfix = verb == "guest_night_lobby" || verb == "guest_pekora_lobby";
@@ -675,7 +691,7 @@ Json stageMenuState() {
         g_ModuleInterface->CallBuiltin("instance_number", {objPlayerManagerIndex}).ToInt32() != 1) return nullptr;
     const auto manager = g_ModuleInterface->CallBuiltin("instance_find", {objPlayerManagerIndex, 0});
     Json state = Json::object();
-    for (const auto* field : {"paused", "canControl", "pauseOption", "quitConfirm", "quitOption",
+    for (const auto* field : {"paused", "canControl", "pauseOption", "quitConfirm", "quitOption", "perksMenu",
             "leveled", "gotBox", "gotAnvil", "gotGoldenAnvil", "gotSticker", "gameOvered", "gameWon", "gameOverTime",
             "boxOpenned", "boxAnimState", "boxItemAmount", "boxCoinGain", "boxCoinRate", "currentBoxItem", "superBox",
             "stickerOption", "stickerAction", "stickerActionSelected", "usedAnvil", "collabDone"})
@@ -723,6 +739,7 @@ Json stageMenuAction(const std::string& verb) {
     const char* name = nullptr;
     if (verb == "pause_stage" && !active("paused")) name = "PlayerPause";
     if (verb == "pause_down" && active("paused") && !active("quitConfirm")) name = "SelectDown";
+    if (verb == "pause_back" && active("paused") && !active("quitConfirm") && !active("perksMenu")) name = "ReturnMenu";
     if (verb == "pause_confirm" && active("paused") &&
         ((active("quitConfirm") && before["quitOption"] == 0) ||
          (!active("quitConfirm") && before["pauseOption"] == 5))) name = "Confirmed";
@@ -1048,6 +1065,38 @@ Json fixtureFields(const YYTK::RValue& actor) {
 
 int fixtureAnvilId = -1;
 double fixtureGoldenAnvilX = 0;
+int fixtureMerchId = -1;
+
+Json merchFixtureState() {
+    if (!hasConnected || !isHost || atTitle()) return nullptr;
+    Json players = Json::array();
+    for (const auto& [id, actor] : playerMap) {
+        const auto scripts = getInstanceVariable(actor, GML_scripts);
+        RValue skill, config, heal;
+        bool available = property(scripts, "SimpOfAllTime", skill) &&
+            property(skill, "config", config) && property(config, "healArray", heal) &&
+            heal.m_Kind == VALUE_ARRAY;
+        const auto buffs = getInstanceVariable(actor, GML_buffs);
+        RValue buff;
+        const bool hasBuff = property(buffs, "SimpOfAllTime", buff);
+        players.push_back({{"player_id", id}, {"has_merch_skill", available},
+            {"hp", scalarProperty(actor, "currentHP")}, {"max_hp", scalarProperty(actor, "HP")},
+            {"merch_buff", hasBuff}, {"merch_buff_timer", hasBuff ? scalarProperty(buff, "timer") : Json(nullptr)},
+            {"heal_array_size", available ? g_ModuleInterface->CallBuiltin("array_length", {heal}).ToInt32() : 0}});
+    }
+    const bool exists = fixtureMerchId >= 0 &&
+        g_ModuleInterface->CallBuiltin("instance_exists", {fixtureMerchId}).ToBoolean();
+    Json merch = {{"exists", exists}, {"id", fixtureMerchId}};
+    if (exists) {
+        for (const auto* field : {"picked", "pickable", "x", "y"})
+            merch[field] = scalarProperty(RValue(fixtureMerchId), field);
+        const auto collector = g_ModuleInterface->CallBuiltin("variable_instance_get", {fixtureMerchId, "player"});
+        if (collector.m_Kind == VALUE_REF || collector.m_Kind == VALUE_OBJECT)
+            merch["collector_player_id"] = getPlayerID(collector.ToInstance());
+    }
+    return {{"players", players}, {"merch", merch}, {"active_player_context", getCurPlayerID()},
+        {"collision", TestMerchCollisionSnapshot()}};
+}
 
 Json gameplayFixture(const std::string& verb) {
     const auto menu = stageMenuState();
@@ -1123,6 +1172,58 @@ Json gameplayFixture(const std::string& verb) {
             {"fixture_mutations", Json::array()}, {"acceptance_requires_host_meter_consumption", true}};
     }
     if (!isHost) return {{"status", "rejected"}, {"error", "host_only_test_fixture"}};
+    if (verb == "merch_owner_skill" || verb == "merch_guest_skill") {
+        const auto guest = std::find_if(playerMap.begin(), playerMap.end(), [](const auto& p) { return p.first != 0; });
+        const auto id = verb == "merch_owner_skill" ? 0 : guest->first;
+        if (verb == "merch_owner_skill")
+            g_ModuleInterface->CallBuiltin("variable_global_set", {"experience", 0.0});
+        levelUpPausedList.emplace_back(id, optionType_Skill, "SimpOfAllTime");
+        return {{"status", "accepted"}, {"queued_native_skill", "SimpOfAllTime"}, {"player_id", id}};
+    }
+    if (verb == "merch_collision_guest") {
+        const auto guest = std::find_if(playerMap.begin(), playerMap.end(), [](const auto& p) { return p.first != 0; });
+        CInstance* merch = nullptr;
+        if (!Aurie::AurieSuccess(g_ModuleInterface->GetInstanceObject(fixtureMerchId, merch)) || !merch)
+            return {{"status", "rejected"}, {"error", "fixture_merch_missing"}};
+        CInstance* collector = nullptr;
+        if (!Aurie::AurieSuccess(g_ModuleInterface->GetInstanceObject(guest->second.ToInt32(), collector)) || !collector)
+            return {{"status", "rejected"}, {"error", "fixture_collector_missing"}};
+        RValue result;
+        const auto object = g_ModuleInterface->CallBuiltin("asset_get_index", {"obj_hololiveMerch"});
+        const auto status = g_ModuleInterface->CallBuiltinEx(result, "event_perform_object", merch,
+            collector, {object, 4, objPlayerIndex});
+        return {{"status", Aurie::AurieSuccess(status) ? "accepted" : "rejected"},
+            {"native_event", "obj_hololiveMerch collision obj_Player"}, {"guest_id", guest->first}};
+    }
+    if (verb == "merch_at_guest") {
+        const auto guest = std::find_if(playerMap.begin(), playerMap.end(), [](const auto& p) { return p.first != 0; });
+        const auto host = playerMap.find(0);
+        const double x = getInstanceVariable(host->second, GML_x).ToDouble() + 240.0;
+        const auto y = getInstanceVariable(host->second, GML_y);
+        setInstanceVariable(guest->second, GML_x, x);
+        setInstanceVariable(guest->second, GML_y, y);
+        for (const auto& [id, actor] : playerMap)
+            setInstanceVariable(actor, GML_currentHP, getInstanceVariable(actor, GML_HP).ToDouble() * 0.5);
+        const auto object = g_ModuleInterface->CallBuiltin("asset_get_index", {"obj_hololiveMerch"});
+        const auto merch = g_ModuleInterface->CallBuiltin("instance_create_depth", {x, y, -15000.0, object});
+        RValue method;
+        if (!property(merch, "Set", method) || !g_ModuleInterface->CallBuiltin("is_method", {method}).ToBoolean())
+            return {{"status", "rejected"}, {"error", "native_merch_set_missing"}};
+        const auto arguments = g_ModuleInterface->CallBuiltin("array_create", {1});
+        g_ModuleInterface->CallBuiltin("array_set", {arguments, 0, 1.0});
+        g_ModuleInterface->CallBuiltin("method_call", {method, arguments});
+        // Align the native collision masks, which use different sprite origins.
+        const auto center = [](const RValue& actor, const char* first, const char* second) {
+            return (g_ModuleInterface->CallBuiltin("variable_instance_get", {actor, first}).ToDouble() +
+                g_ModuleInterface->CallBuiltin("variable_instance_get", {actor, second}).ToDouble()) * 0.5;
+        };
+        setInstanceVariable(merch, GML_x, getInstanceVariable(merch, GML_x).ToDouble() +
+            center(guest->second, "bbox_left", "bbox_right") - center(merch, "bbox_left", "bbox_right"));
+        setInstanceVariable(merch, GML_y, getInstanceVariable(merch, GML_y).ToDouble() +
+            center(guest->second, "bbox_top", "bbox_bottom") - center(merch, "bbox_top", "bbox_bottom"));
+        fixtureMerchId = getInstanceVariable(merch, GML_id).ToInt32();
+        return {{"status", "accepted"}, {"merch_id", fixtureMerchId}, {"guest_id", guest->first}};
+    }
     if (verb == "guest_hotfix_protect") {
         for (const auto& player : playerMap) {
             setInstanceVariable(player.second, GML_currentHP, getInstanceVariable(player.second, GML_HP));
@@ -1489,6 +1590,11 @@ void publish() {
     state["duets"] = DuetSpecials::Snapshot();
     state["loot"] = TeamLoot::Snapshot();
     state["combat_feedback"] = CombatFeedback::Snapshot();
+    state["movement_prediction"] = MovementPrediction::Snapshot();
+    state["movement_prediction"]["camera_x"] = clientCamPosX;
+    state["movement_prediction"]["camera_y"] = clientCamPosY;
+    state["movement_prediction"]["last_input_response"] = movementResponse;
+    state["merch_fixture"] = merchFixtureState();
     if (hasConnected && !atTitle()) state["pickup_view"] = pickupViewState();
     state["selection"] = {{"has_selected_map", hasSelectedMap}, {"selected_map", curSelectedMap},
         {"game_mode", curSelectedGameMode}, {"stage_sprite", curSelectedStageSprite},
@@ -1562,7 +1668,26 @@ void Tick() {
     try {
         require(validated && ready && mainThread == GetCurrentThreadId() && !isSteamInitialized);
         ++frame;
+        if (movementInputActive && frame >= movementInputExpires) {
+            movementInputActive = false;
+            movementInputBits = 0;
+        }
         bool forceSnapshot = frame == 1 || confirmChanged, quit = false;
+        if (movementProbePending && frame > movementProbeFrame && !atTitle() &&
+            playerMap.find(clientID) != playerMap.end()) {
+            const auto actor = playerMap.at(clientID);
+            const double x = getInstanceVariable(actor, GML_x).ToDouble();
+            const double y = getInstanceVariable(actor, GML_y).ToDouble();
+            const auto prediction = MovementPrediction::Snapshot();
+            if (std::hypot(x - movementProbeX, y - movementProbeY) > 0.01 || frame >= movementProbeFrame + 8) {
+                movementResponse = {{"frames", frame - movementProbeFrame},
+                    {"distance", std::hypot(x - movementProbeX, y - movementProbeY)},
+                    {"input_sequence", movementProbeSequence},
+                    {"before_ack", prediction["last_ack"].get<uint32_t>() < movementProbeSequence}};
+                movementProbePending = false;
+                forceSnapshot = true;
+            }
+        }
         confirmChanged = false;
         if (confirmPending && frame > confirmFrame) {
             // A press is offered for exactly one input frame. Never retain it
@@ -1623,6 +1748,31 @@ void Tick() {
                             result["run_coins"] = 137;
                         }
                     }
+                } else if (verb == "movement_delay_160" || verb == "movement_delay_off") {
+                    const bool allowed = !isHost && hasConnected && !atTitle();
+                    if (allowed) MovementPrediction::TestSetLatency(verb == "movement_delay_160" ? 80 : 0,
+                        verb == "movement_delay_160" ? 15 : 0);
+                    result = {{"sequence", lastSequence}, {"verb", verb}, {"status", allowed ? "accepted" : "rejected"},
+                        {"movement", MovementPrediction::Snapshot()}};
+                } else if (verb == "move_right" || verb == "move_left" || verb == "move_up" ||
+                           verb == "move_down" || verb == "move_diag" || verb == "move_stop") {
+                    const bool allowed = hasConnected && !atTitle() && !stageMenuState().is_null();
+                    if (allowed) {
+                        movementInputActive = true;
+                        movementInputBits = verb == "move_right" ? 8 : verb == "move_left" ? 4 :
+                            verb == "move_up" ? 2 : verb == "move_down" ? 1 : verb == "move_diag" ? 9 : 0;
+                        movementInputExpires = frame + 600;
+                        if (!isHost && movementInputBits && playerMap.find(clientID) != playerMap.end()) {
+                            movementProbeX = getInstanceVariable(playerMap.at(clientID), GML_x).ToDouble();
+                            movementProbeY = getInstanceVariable(playerMap.at(clientID), GML_y).ToDouble();
+                            movementProbeSequence = MovementPrediction::Snapshot()["last_sent"].get<uint32_t>() + 1;
+                            movementProbeFrame = frame;
+                            movementProbePending = true;
+                            movementResponse = nullptr;
+                        }
+                    }
+                    result = {{"sequence", lastSequence}, {"verb", verb}, {"status", allowed ? "accepted" : "rejected"},
+                        {"held_bits", movementInputBits}, {"expires_frame", movementInputExpires}};
                 } else if (verb == "guest_pickup_without_metadata") {
                     result = guestPickupWithoutMetadataFixture();
                     result["sequence"] = lastSequence;
@@ -1659,7 +1809,7 @@ void Tick() {
                     result = {{"sequence", lastSequence}, {"verb", verb}, {"status", accepted ? "accepted" : "rejected"}};
                 } else if (verb == "open_character" || verb == "open_stage" || verb == "ready" || verb == "start_stage" ||
                            verb == "reward_repro_lobby" || verb == "startup_repro_lobby" ||
-                           verb == "guest_night_lobby" || verb == "guest_pekora_lobby") {
+                           verb == "guest_night_lobby" || verb == "guest_pekora_lobby" || verb == "ollie_merch_lobby") {
                     result = lobbyAction(verb);
                     result["sequence"] = lastSequence;
                     result["verb"] = verb;
@@ -1681,7 +1831,7 @@ void Tick() {
                     }
                     result["sequence"] = lastSequence;
                     result["verb"] = verb;
-                } else if (verb == "pause_stage" || verb == "pause_down" || verb == "pause_confirm") {
+                } else if (verb == "pause_stage" || verb == "pause_down" || verb == "pause_confirm" || verb == "pause_back") {
                     result = stageMenuAction(verb);
                     result["sequence"] = lastSequence;
                     result["verb"] = verb;
@@ -1734,6 +1884,7 @@ void Tick() {
                     } else result={{"status","rejected"},{"error","reward_menu_not_ready"},{"menu",menu}};
                     result["sequence"]=lastSequence; result["verb"]=verb;
                 } else if (verb == "fatal_host_fixture" || verb == "fatal_guest_fixture" || verb == "loot_pass" || verb == "loot_pass_state" ||
+                           verb == "merch_owner_skill" || verb == "merch_guest_skill" || verb == "merch_at_guest" || verb == "merch_collision_guest" ||
                            verb == "guest_hotfix_protect" || verb == "golden_anvil_split_fixture" || verb == "golden_anvil_guest_pair_fixture" || verb == "golden_anvil_eligibility" ||
                            verb == "box_host_fixture" || verb == "box_guest_fixture" ||
                            verb == "anvil_host_fixture" || verb == "anvil_guest_fixture" ||
@@ -1774,6 +1925,25 @@ void Tick() {
             g_ModuleInterface->CallBuiltin("game_end", {});
         }
     } catch (...) { abortTest(); }
+}
+
+bool OverrideHeldInput(const char* binding, YYTK::RValue& value) {
+    if (!ready || !movementInputActive || GetCurrentThreadId() != mainThread ||
+        !hasConnected || atTitle() || isClientPaused || hasHostPaused || IsWaitingForParty()) return false;
+    const std::string name(binding);
+    const unsigned bit = name == "down" ? 1 : name == "up" ? 2 : name == "left" ? 4 : name == "right" ? 8 : 0;
+    if (!bit) return false;
+    value = YYTK::RValue((movementInputBits & bit) != 0);
+    return true;
+}
+
+YYTK::RValue& InputCheckAfter(YYTK::CInstance*, YYTK::CInstance*, YYTK::RValue& value,
+    int count, YYTK::RValue** arguments) {
+    try {
+        if (count > 0 && arguments && arguments[0] && arguments[0]->m_Kind == YYTK::VALUE_STRING)
+            OverrideHeldInput(arguments[0]->ToString().data(), value);
+    } catch (...) { abortTest(); }
+    return value;
 }
 
 YYTK::RValue& InputCheckPressedAfter(YYTK::CInstance*, YYTK::CInstance*,
